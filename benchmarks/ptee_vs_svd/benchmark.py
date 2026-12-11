@@ -56,7 +56,7 @@ import matplotlib.pyplot as plt
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "src"))
-from muaxis.processing import spectral_r2_map, decompose_stack  # noqa: E402
+from muaxis.processing import spectral_r2_map, decompose_stack, segment_clusters  # noqa: E402
 from phantom import build_phantom  # noqa: E402
 
 OUT = HERE / "outputs"
@@ -145,7 +145,13 @@ def _peak_map(odp, in_win):
     return idx[np.argmax(sm[idx], axis=0)]
 
 
-def ptee_extract(od, energies, n_phases, *, min_mode_frac=5e-4, peak_window=(284.0, 291.5)):
+# Smallest 4-connected cluster kept when building an endmember (GUI "minimum
+# area"); isolated noise pixels whose peak-map value happens to match are dropped.
+MIN_CLUSTER_AREA = 3
+
+
+def ptee_extract(od, energies, *, min_mode_frac=5e-4, peak_window=(284.0, 291.5),
+                 min_cluster_area=None):
     """Extract (matrix + minor) endmember spectra from the OD cube alone.
 
     The peak map is built from the pre-edge-subtracted cube; its populated
@@ -153,9 +159,15 @@ def ptee_extract(od, energies, n_phases, *, min_mode_frac=5e-4, peak_window=(284
     energies are excluded, where photon noise makes the per-pixel maximum
     wander).  The strongest mode is the matrix; each remaining candidate peak
     defines a cluster of pixels whose maximum OD sits there — where the phase
-    dominates it is close to pure — whose mean is the extracted endmember.
+    dominates it is close to pure.  As in the GUI segmentation (and Fig. 3C),
+    those pixels are grouped into 4-connected clusters, clusters smaller than
+    ``min_cluster_area`` are discarded, and the mean OD of the remaining
+    clusters is the extracted endmember.  The number of phases is NOT an input:
+    every histogram mode that passes the rule becomes an endmember.
     Returns (refs (n, E), peak_energies (n,)), matrix first.
     """
+    if min_cluster_area is None:
+        min_cluster_area = MIN_CLUSTER_AREA
     odp = _pre_edge_subtract(od)
     E = od.shape[0]
     in_win = (energies >= peak_window[0]) & (energies <= peak_window[1])
@@ -168,11 +180,13 @@ def ptee_extract(od, energies, n_phases, *, min_mode_frac=5e-4, peak_window=(284
     cand.sort(key=lambda i: counts[i], reverse=True)
     if not cand:
         cand = [int(np.argmax(counts))]
-    matrix_e, minor_es = cand[0], cand[1:n_phases]
+    matrix_e, minor_es = cand[0], cand[1:]
     flat = od.reshape(E, -1); pk_flat = pk.ravel(); finite = np.isfinite(flat).all(axis=0)
     refs, peak_es, claimed = [], [], np.zeros(npix, bool)
     for te in minor_es:
-        m = finite & (np.abs(pk_flat - te) <= 1)
+        lo, hi = max(0, te - 1), min(E - 1, te + 1)
+        seg = segment_clusters(pk.astype(float), od, threshold=(lo, hi), minimum_area=min_cluster_area)
+        m = (seg.labels.ravel() > 0) & finite
         if m.sum() < 5:
             continue
         refs.append(np.nanmean(flat[:, m], axis=1)); peak_es.append(energies[te]); claimed |= m
@@ -188,7 +202,7 @@ def extracted_refs_by_phase(ph):
     (P, E) array with a NaN row for any phase that produced no distinct peak-map
     mode (so its PTEE detection map is empty = missed)."""
     window = (284.0, 291.5)                      # same π* window as the peak map
-    ext, peaks = ptee_extract(ph.od, ph.energies, len(ph.names), peak_window=window)
+    ext, peaks = ptee_extract(ph.od, ph.energies, peak_window=window)
     win = np.flatnonzero((ph.energies >= window[0]) & (ph.energies <= window[1]))
     true_peaks = ph.energies[win[np.argmax(ph.endmembers[:, win], axis=1)]]
     P, E = len(ph.names), ph.od.shape[0]
@@ -650,7 +664,7 @@ def main() -> int:
 
     def ptee_full(cube):
         # Whole PTEE pipeline: endmember extraction + R² mapping.
-        ext, _ = ptee_extract(cube, ph.energies, len(ph.names))
+        ext, _ = ptee_extract(cube, ph.energies)
         ptee_r2_maps(paper_normalize(cube, ph.energies), paper_normalize(ext, ph.energies), "None")
 
     def cluster_fast(cube):

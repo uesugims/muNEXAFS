@@ -49,10 +49,10 @@ Supervised (PTEE / SAM / LCF, same known spectra) | unsupervised (PCA / SVD raw 
 | matrix | 93.53 | **0.999±0.000** | 1.000±0.000 | 0.999±0.000 | 0.991±0.000 | 0.991±0.000 | 0.999±0.000 |
 | minor1 | 4.82 | **0.989±0.007** | 0.989±0.008 | 0.996±0.002 | 0.996±0.002 | 0.994±0.002 | 0.982±0.008 |
 | minor2 | 1.30 | **0.973±0.009** | 0.965±0.029 | 0.988±0.009 | 0.987±0.003 | 0.983±0.004 | 0.976±0.006 |
-| minor3 | 0.36 | **0.907±0.017** | 0.944±0.051 | 0.969±0.022 | 0.322±0.055 | 0.334±0.063 | 0.939±0.013 |
-| minor4 | 0.09 | **0.734±0.041** | 0.952±0.035 | 0.967±0.019 | 0.309±0.151 | 0.330±0.096 | 0.478±0.391 |
+| minor3 | 0.36 | **0.907±0.018** | 0.944±0.051 | 0.969±0.022 | 0.322±0.055 | 0.334±0.063 | 0.939±0.013 |
+| minor4 | 0.09 | **0.746±0.040** | 0.952±0.035 | 0.967±0.019 | 0.309±0.151 | 0.330±0.096 | 0.478±0.391 |
 
-Minor-phase mean F1 — supervised: **PTEE 0.901**, SAM 0.962, LCF 0.980; unsupervised: PCA 0.653, SVD 0.660, PCA+cluster 0.844.
+Minor-phase mean F1 — supervised: **PTEE 0.904**, SAM 0.962, LCF 0.980; unsupervised: PCA 0.653, SVD 0.660, PCA+cluster 0.844.
 
 ### Table 2 — detected area % (compare with the true area % — much larger = over-detection)
 
@@ -76,15 +76,15 @@ Minor-phase mean F1 — supervised: **PTEE 0.901**, SAM 0.962, LCF 0.980; unsupe
 
 Timed **single-threaded (BLAS/OpenMP pinned to 1 thread)** for reproducibility. Absolute times still depend on the CPU, so the portable results are the **relative speed-up** and the **scaling slope**, not the milliseconds.
 
-- **Measured on:** Apple M4 (10 physical / 10 logical cores, 17.2 GB RAM), macOS-26.6.2-arm64-arm-64bit-Mach-O.
-- **Software:** Python 3.13.4, numpy 2.4.6 (BLAS: accelerate), scipy 1.18.0; single process, threads pinned to **1**.
-- **PTEE** (all references, min–max R²): **66.3 ms**
-- **SAM** (spectral-angle correlation, supervised): 144.9 ms
-- **LCF** (non-negative linear-combination fit, supervised): 101.8 ms
-- **PCA** (centered SVD): 582.4 ms
-- **SVD** (uncentered): 571.8 ms
-- **PCA+cluster** (PCA + k-means, the realistic workflow): 1633.4 ms
-- The supervised target methods are all cheap closed-form passes: PTEE ≈ SAM (~66–145 ms), LCF 102 ms. PTEE is ~**8.8×** faster than a bare PCA/SVD decomposition and ~**24.6×** faster than the full PCA+cluster workflow, and scales more gently with pixel count (fig 3, right).
+- **Measured on:** Apple M4 (10 physical / 10 logical cores, 17.2 GB RAM), macOS-27.2.1-arm64-arm-64bit-Mach-O.
+- **Software:** Python 3.13.4, numpy 2.5.3 (BLAS: accelerate), scipy 1.18.1; single process, threads pinned to **1**.
+- **PTEE** (all references, min–max R²): **57.9 ms**
+- **SAM** (spectral-angle correlation, supervised): 135.1 ms
+- **LCF** (non-negative linear-combination fit, supervised): 103.5 ms
+- **PCA** (centered SVD): 462.0 ms
+- **SVD** (uncentered): 461.4 ms
+- **PCA+cluster** (PCA + k-means, the realistic workflow): 1529.7 ms
+- The supervised target methods are all cheap closed-form passes: PTEE ≈ SAM (~58–135 ms), LCF 104 ms. PTEE is ~**8.0×** faster than a bare PCA/SVD decomposition and ~**26.4×** faster than the full PCA+cluster workflow, and scales more gently with pixel count (fig 3, right).
 - **Non-negativity comes free with PTEE.** Obtaining *physically non-negative, interpretable* component spectra and abundances from the variance route needs a further **iterative MCR-ALS / NMF** step on top of PCA (+cluster), which repeats a decomposition of this size many times — so the real-world speed gap is larger still. PTEE uses measured spectra as endmembers, so non-negativity holds by construction with no iteration.
 
 ## Takeaways

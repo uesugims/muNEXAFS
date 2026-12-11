@@ -163,7 +163,7 @@ def run_condition(**kw):
     ph = build_phantom(size=kw.get("size", 256), i0_counts=kw["i0"], seed=kw["seed"],
                        minor_level=kw["minor_level"])
     n = len(ph.names)
-    refs, peak_es = ptee_extract(ph.od, ph.energies, n)
+    refs, peak_es = ptee_extract(ph.od, ph.energies)
     true_peaks = ph.energies[np.argmax(ph.endmembers, axis=1)]
     assign, rmse = match_to_truth(refs, ph.endmembers, peak_es, true_peaks)
     # peak-energy error vs the matched true spectrum
