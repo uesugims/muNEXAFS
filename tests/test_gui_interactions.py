@@ -286,6 +286,33 @@ class FittingBandNormalizationTests(unittest.TestCase):
         self.assertAlmostEqual(float(np.nanmean(data[band, 0, 0])), 1.0, places=6)
         self.assertAlmostEqual(float(np.nanmean(refs[0][band])), 1.0, places=6)
 
+    def test_changing_colors_recolors_the_map_without_rerunning(self):
+        from muaxis.processing.fitting import CHANNEL_PALETTES
+        self.win.labels[2].setCurrentText("G")
+        self.win.run_fit()
+        r2 = self.win.result.r2
+        sent, saved = [], []
+        self.win.resultReady.connect(sent.append); self.win.channelColorsChanged.connect(saved.append)
+        self.win.palette_combo.setCurrentText("Bright")
+        self.assertEqual(saved, [CHANNEL_PALETTES["Bright"]])
+        self.assertEqual(len(sent), 1)
+        self.assertIs(sent[0].r2, r2)
+        self.assertEqual(sent[0].analysis_parameters["channels"]["B"]["color"], "#50a8ff")
+        np.testing.assert_allclose(sent[0].rgb_y[0, 0, :3], np.array([0x50, 0xa8, 0xff]) / 255, atol=1e-5)
+        self.win.color_buttons[2].setColor("#3399ff")
+        self.assertEqual(self.win.palette_combo.currentText(), "Custom")
+        np.testing.assert_allclose(sent[-1].rgb_y[0, 0, :3], [0.2, 0.6, 1.0], atol=1e-5)
+
+    def test_main_window_remembers_map_colors(self):
+        w = MainWindow()
+        with tempfile.TemporaryDirectory() as tmp:
+            w._channel_color_path = Path(tmp) / "colors.json"
+            self.assertEqual(w._load_channel_colors()[2], "#0000ff")
+            colors = ("#ff0000", "#00ff00", "#3399ff", "#ffff00")
+            w._save_channel_colors(colors)
+            self.assertEqual(w._load_channel_colors(), colors)
+        w.close()
+
 
 class SegmentationProfileNormalizationTests(unittest.TestCase):
     @classmethod

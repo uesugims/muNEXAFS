@@ -10,6 +10,15 @@ import numpy as np
 
 MISSING = "Not recorded"
 CHANNEL_COLORS = ("#ff4040", "#40d060", "#4080ff", "#ffd020")
+
+
+def channel_line_color(index, color=None):
+    """Spectrum line colour for an RGBY channel: the chosen map colour, or a
+    softened version where the map uses the standard pure primary."""
+    from .processing.fitting import DEFAULT_CHANNEL_COLORS
+    return CHANNEL_COLORS[index] if color in (None, DEFAULT_CHANNEL_COLORS[index]) else color
+
+
 CLUSTER_COLORS = ("#ff5050", "#50b4ff", "#64dc64", "#ffbe3c", "#c864ff", "#32dcc8", "#ff64b4", "#a0dc50")
 
 
@@ -308,7 +317,7 @@ def build_report_payload(window):
                 channel = "RGBY"[i]
                 ch = params.get("channels", {}).get(channel, {})
                 name = f"PTEE {channel} — {ch.get('label', MISSING)} / cluster {ch.get('cluster_id', MISSING)} — {suffix}"
-                profile = add_spectrum(name, values, CHANNEL_COLORS[i])
+                profile = add_spectrum(name, values, channel_line_color(i, ch.get("color")))
                 if suffix == "mapping endmember" and profile:
                     profiles.append(profile)
                     used[name] = profile["values"]

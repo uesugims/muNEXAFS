@@ -384,7 +384,11 @@ R² and rendered as a colour map (`muaxis.processing.fitting.spectral_r2_map`).
    single-phase assignment if you want one phase per pixel, and a Gaussian blur
    radius if needed.
 5. Press "Run" to map. The RGBY map appears at the bottom.
-6. Press "Save map" to add `PTEE RGBY map` to the main window's layer list.
+6. If a color is hard to see, choose a set under "Map colors" (Standard / Bright /
+   Color-blind safe), or click the color button beside R / G / B / Y to pick any
+   color. The map is recolored without rerunning, and the colors are remembered
+   for the next scan.
+7. Press "Save map" to add `PTEE RGBY map` to the main window's layer list.
 
 ---
 

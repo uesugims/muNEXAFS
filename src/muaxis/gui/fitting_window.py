@@ -4,21 +4,27 @@ from dataclasses import replace
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 from scipy.ndimage import gaussian_filter
-from ..processing.fitting import SpectralFitResult, spectral_r2_map
+from ..processing.fitting import CHANNEL_PALETTES, DEFAULT_CHANNEL_COLORS, SpectralFitResult, compose_rgby, spectral_r2_map
+from ..report_data import channel_line_color
 
 class FittingWindow(QMainWindow):
     resultReady = Signal(object)
+    channelColorsChanged = Signal(object)  # tuple of four "#rrggbb"
     colors = ("R", "G", "B", "Y")
-    def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD") -> None:
+    def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD", channel_colors=DEFAULT_CHANNEL_COLORS) -> None:
         super().__init__(); self.setMinimumSize(0, 0); self.setMinimumWidth(0); self.energies_eV, self.od_stack, self.groups = energies_eV, od_stack, profile_groups; self.pre_edge_range = pre_edge_range; self.result = None
         self.setWindowTitle("muNEXAFS — Peak-Targeted Endmember Extraction (PTEE, + R2 RGBY)"); self.resize(1100, 760)
         self.input_source = input_source
-        root = QVBoxLayout(); self.labels=[]; self.profiles=[]
+        root = QVBoxLayout(); self.labels=[]; self.profiles=[]; self.color_buttons=[]
         body = QHBoxLayout(); left = QVBoxLayout(); right = QVBoxLayout()
         for color in self.colors:
-            channel=QLabel(color); channel.setFixedWidth(12); label=QComboBox(); label.setMinimumWidth(0); label.addItem("None"); label.addItems(list(self.groups)); profile=QComboBox(); profile.setMinimumWidth(0); self.labels.append(label); self.profiles.append(profile); index=len(self.labels)-1; label.currentTextChanged.connect(lambda _, i=index: self._profiles_changed(i)); profile.currentIndexChanged.connect(self._plot_refs); right.addWidget(channel); right.addWidget(label); right.addWidget(profile)
+            channel=QLabel(color); channel.setFixedWidth(12); label=QComboBox(); label.setMinimumWidth(0); label.addItem("None"); label.addItems(list(self.groups)); profile=QComboBox(); profile.setMinimumWidth(0); self.labels.append(label); self.profiles.append(profile); index=len(self.labels)-1; label.currentTextChanged.connect(lambda _, i=index: self._profiles_changed(i)); profile.currentIndexChanged.connect(self._plot_refs); button=pg.ColorButton(color=channel_colors[index]); button.colorDialog.setOption(QColorDialog.ColorDialogOption.ShowAlphaChannel, False); button.setToolTip(f"Display color of the {color} channel"); button.sigColorChanged.connect(self._colors_changed); self.color_buttons.append(button); channel_row=QHBoxLayout(); channel_row.addWidget(channel); channel_row.addWidget(button, 1); right.addLayout(channel_row); right.addWidget(label); right.addWidget(profile)
+        # Channel colours are display only: changing them recolours the finished map
+        # without rerunning the fit.
+        right.addWidget(QLabel("Map colors")); self.palette_combo=QComboBox(); self.palette_combo.addItems([*CHANNEL_PALETTES, "Custom"]); self.palette_combo.setToolTip("Color set for the R, G, B and Y channels.\nClick a channel's color button to choose any other color."); right.addWidget(self.palette_combo)
+        self._sync_palette_combo(); self.palette_combo.currentTextChanged.connect(self._palette_selected)
         # Normalization modes.  Options 2-4 first remove the pre-edge baseline
         # (from both pixels and references) so the map reflects chemistry, not
         # thickness; they then differ in how amplitude is handled:
@@ -50,6 +56,28 @@ class FittingWindow(QMainWindow):
         self.map=pg.ImageView(view=pg.PlotItem()); self.map.setMinimumSize(0,0); self.map.ui.roiBtn.hide(); self.map.ui.menuBtn.hide(); left.addWidget(self.map,3); self.status=QLabel("Select references and Run"); left.addWidget(self.status); body.addLayout(left,4); body.addLayout(right,1); root.addLayout(body)
         central=QWidget(); central.setMinimumSize(0,0); central.setLayout(root); self.setCentralWidget(central)
         for i in range(4): self._profiles_changed(i)
+    def channel_colors(self):
+        """Current R, G, B, Y display colours as "#rrggbb"."""
+        return tuple(button.color().name() for button in self.color_buttons)
+    def _sync_palette_combo(self):
+        colors = self.channel_colors()
+        name = next((n for n, c in CHANNEL_PALETTES.items() if c == colors), "Custom")
+        blocked = self.palette_combo.blockSignals(True); self.palette_combo.setCurrentText(name); self.palette_combo.blockSignals(blocked)
+    def _palette_selected(self, name):
+        if name not in CHANNEL_PALETTES:
+            return
+        for button, color in zip(self.color_buttons, CHANNEL_PALETTES[name]):
+            blocked = button.blockSignals(True); button.setColor(color); button.blockSignals(blocked)
+        self._colors_changed()
+    def _colors_changed(self, *_):
+        self._sync_palette_combo(); self._plot_refs(); colors = self.channel_colors(); self.channelColorsChanged.emit(colors)
+        if self.result is None:
+            return
+        parameters = dict(self.result.analysis_parameters)
+        parameters["channels"] = {c: {**parameters["channels"][c], "color": colors[i]} for i, c in enumerate(self.colors)}
+        self.result = replace(self.result, rgb_y=compose_rgby(self.result.weights, colors), analysis_parameters=parameters)
+        self.map.setImage(self.result.rgb_y, autoLevels=False, autoRange=False, levels=(0.0, 1.0))
+        self.status.setText("Map colors updated"); self.resultReady.emit(self.result)
     def _profiles_changed(self, i):
         self.profiles[i].clear(); group=self.groups.get(self.labels[i].currentText(), {}); ids=group.get("cluster_ids", []) if self.labels[i].currentText() != "None" else []; prof=group.get("profiles", []) if self.labels[i].currentText() != "None" else []
         self.profiles[i].addItems([str(x) for x in ids]); self._plot_refs()
@@ -118,7 +146,7 @@ class FittingWindow(QMainWindow):
             return data, refs, "None"
         return data, refs, "None"
     def _plot_refs(self):
-        self.plot.clear(); refs=self._display_refs(); colors=("#ff4040","#40d060","#4080ff","#ffd020")
+        self.plot.clear(); refs=self._display_refs(); colors=[channel_line_color(i, c) for i, c in enumerate(self.channel_colors())]
         for i,row in enumerate(refs):
             if np.isfinite(row).any():
                 self.plot.plot(self.energies_eV,row,pen=pg.mkPen(colors[i],width=2),name=self.colors[i])
@@ -141,6 +169,7 @@ class FittingWindow(QMainWindow):
             "gaussian_sigma_pixels": radius if self.blur_check.isChecked() else 0.0,
             "channels": {
                 color: {"label": label.currentText(), "cluster_id": profile.currentText() or None,
+                        "color": self.channel_colors()[i],
                         "active": bool(np.isfinite(raw_refs[i]).all())}
                 for i, (color, label, profile) in enumerate(zip(self.colors, self.labels, self.profiles))
             },
@@ -152,10 +181,11 @@ class FittingWindow(QMainWindow):
             parameters["normalization_band_eV"] = list(self._norm_band())
         self.result = replace(
             spectral_r2_map(data, self.energies_eV, refs, normalization=norm, r2_floor=self.floor.value(),
-                            classifier=classifier, single_phase=self.single_phase_check.isChecked()),
+                            classifier=classifier, single_phase=self.single_phase_check.isChecked(),
+                            channel_colors=self.channel_colors()),
             raw_references=raw_refs, analysis_parameters=parameters,
         )
-        self.map.setImage(self.result.rgb_y,autoLevels=False,autoRange=True); self.status.setText(f"{classifier} RGBY map ready"); self.save.setEnabled(True); self.resultReady.emit(self.result)
+        self.map.setImage(self.result.rgb_y,autoLevels=False,autoRange=True,levels=(0.0,1.0)); self.status.setText(f"{classifier} RGBY map ready"); self.save.setEnabled(True); self.resultReady.emit(self.result)
 
     def save_map(self):
         if self.result is not None:

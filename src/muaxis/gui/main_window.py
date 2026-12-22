@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import os
+import re
 
 import numpy as np
 import pyqtgraph as pg
@@ -141,6 +142,7 @@ class MainWindow(QMainWindow):
         self._od_result: object | None = None
         self._od_roi_bounds: list[int] | None = None
         self._recent_path = Path.home() / ".muaxis_recent_scans.json"
+        self._channel_color_path = Path.home() / ".muaxis_ptee_colors.json"
         self._session_index_path = Path.home() / ".muaxis_sessions.json"
         self._session_fallback_path = Path.cwd() / ".muaxis_sessions.json"
         self._session_index: dict[str, dict] = self._read_session_index()
@@ -1039,8 +1041,28 @@ class MainWindow(QMainWindow):
         groups = {}
         if isinstance(self._segmentation_config, dict):
             groups = self._segmentation_config.get("saved_groups", {}) or {}
-        viewer = FittingWindow(self.scan.energies_eV, self._analysis_stack if self._analysis_stack is not None else self._od_result.optical_density, groups, pre_edge_range=self._pre_edge_range(), input_source="Low-rank reconstructed OD" if self._analysis_stack is not None else "OD")  # type: ignore[attr-defined]
+        viewer = FittingWindow(self.scan.energies_eV, self._analysis_stack if self._analysis_stack is not None else self._od_result.optical_density, groups, pre_edge_range=self._pre_edge_range(), input_source="Low-rank reconstructed OD" if self._analysis_stack is not None else "OD", channel_colors=self._load_channel_colors())  # type: ignore[attr-defined]
+        viewer.channelColorsChanged.connect(self._save_channel_colors)
         self._fitting_windows.append(viewer); viewer.resultReady.connect(self._set_fitting_result); viewer.destroyed.connect(lambda: self._child_window_closed("fitting", viewer)); viewer.show(); self._rebuild_window_menu()
+
+    def _load_channel_colors(self) -> tuple[str, ...]:
+        """Last used PTEE map colours, shared by all scans so that figures of
+        different samples match."""
+        from ..processing.fitting import DEFAULT_CHANNEL_COLORS
+        try:
+            colors = json.loads(self._channel_color_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return DEFAULT_CHANNEL_COLORS
+        if isinstance(colors, list) and len(colors) == 4 and all(
+                isinstance(c, str) and re.fullmatch(r"#[0-9a-f]{6}", c) for c in colors):
+            return tuple(colors)
+        return DEFAULT_CHANNEL_COLORS
+
+    def _save_channel_colors(self, colors: object) -> None:
+        try:
+            self._channel_color_path.write_text(json.dumps(list(colors)), encoding="utf-8")  # type: ignore[call-overload]
+        except OSError:
+            pass
 
     def _set_fitting_result(self, result: object) -> None:
         from ..report_data import result_to_record

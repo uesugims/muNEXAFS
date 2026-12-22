@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 
-from muaxis.processing.fitting import spectral_r2_map
+from muaxis.processing.fitting import compose_rgby, spectral_r2_map
 
 
 class SinglePhaseAssignmentTests(unittest.TestCase):
@@ -78,6 +78,20 @@ class SinglePhaseAssignmentTests(unittest.TestCase):
         self.assertGreater(red[0], 0.0)
         self.assertEqual(red[1], 0.0)
         self.assertEqual(red[2], 0.0)
+
+    def test_channel_colors_only_change_the_display(self):
+        base = spectral_r2_map(self.stack, self.E, self.refs, r2_floor=0.9, single_phase=True)
+        res = spectral_r2_map(self.stack, self.E, self.refs, r2_floor=0.9, single_phase=True,
+                              channel_colors=("#ff0000", "#00ff00", "#3399ff", "#ffff00"))
+        np.testing.assert_array_equal(res.r2, base.r2)
+        np.testing.assert_array_equal(res.rgb_y[..., 3], base.rgb_y[..., 3])
+        np.testing.assert_allclose(res.rgb_y[0, 2, :3], [0.2, 0.6, 1.0], atol=1e-5)
+        np.testing.assert_allclose(base.rgb_y[0, 2, :3], [0.0, 0.0, 1.0], atol=1e-5)
+
+    def test_standard_colors_reproduce_the_original_rgby_mix(self):
+        w = np.random.default_rng(0).random((4, 5, 6))
+        old = np.stack([np.clip(w[0] + w[3], 0, 1), np.clip(w[1] + w[3], 0, 1), w[2], w.max(axis=0)], axis=-1)
+        np.testing.assert_allclose(compose_rgby(w), old, atol=1e-6)
 
 
 if __name__ == "__main__":

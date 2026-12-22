@@ -4,6 +4,25 @@ import numpy as np
 from dataclasses import dataclass, field
 from numpy.typing import NDArray
 
+# Display colours of the R, G, B and Y channels.  "Standard" is the pure-primary
+# palette used before the colours became adjustable.
+CHANNEL_PALETTES = {
+    "Standard": ("#ff0000", "#00ff00", "#0000ff", "#ffff00"),
+    "Bright": ("#ff5050", "#40e070", "#50a8ff", "#ffe030"),
+    "Color-blind safe": ("#d55e00", "#009e73", "#56b4e9", "#f0e442"),
+}
+DEFAULT_CHANNEL_COLORS = CHANNEL_PALETTES["Standard"]
+
+
+def compose_rgby(weights: NDArray[np.float64], colors=DEFAULT_CHANNEL_COLORS) -> NDArray[np.float32]:
+    """Mix (4, y, x) channel weights into an RGBA map with "#rrggbb" colours."""
+    rgb = np.array([[int(c[i:i + 2], 16) / 255 for i in (1, 3, 5)] for c in colors])
+    out = np.empty((*weights.shape[1:], 4), np.float32)
+    out[..., :3] = np.clip(np.einsum("cyx,ck->yxk", weights, rgb), 0, 1)
+    out[..., 3] = np.max(weights, axis=0)
+    return out
+
+
 @dataclass(frozen=True, slots=True)
 class SpectralFitResult:
     r2: NDArray[np.float64]          # (reference, y, x)
@@ -14,6 +33,7 @@ class SpectralFitResult:
     effective_references: NDArray[np.float64] | None = None
     raw_references: NDArray[np.float64] | None = None
     analysis_parameters: dict = field(default_factory=dict)
+    weights: NDArray[np.float64] | None = None  # (4, y, x) R, G, B, Y weights, for recolouring
 
 def _normalize(a: NDArray[np.float64], mode: str) -> NDArray[np.float64]:
     if mode == "None": return a
@@ -22,7 +42,7 @@ def _normalize(a: NDArray[np.float64], mode: str) -> NDArray[np.float64]:
     # Area-normalized spectra are useful when absolute OD should be removed.
     return np.divide(a, np.nanmax(np.abs(a), axis=-1, keepdims=True), out=np.zeros_like(a), where=np.nanmax(np.abs(a), axis=-1, keepdims=True) != 0)
 
-def spectral_r2_map(od_stack: NDArray[np.float64], energies_eV: NDArray[np.float64], references: NDArray[np.float64], reference_energies: NDArray[np.float64] | None = None, *, normalization: str = "Min–max", r2_floor: float = 0.9, classifier: str = "R2", single_phase: bool = False) -> SpectralFitResult:
+def spectral_r2_map(od_stack: NDArray[np.float64], energies_eV: NDArray[np.float64], references: NDArray[np.float64], reference_energies: NDArray[np.float64] | None = None, *, normalization: str = "Min–max", r2_floor: float = 0.9, classifier: str = "R2", single_phase: bool = False, channel_colors=DEFAULT_CHANNEL_COLORS) -> SpectralFitResult:
     od = np.asarray(od_stack, float); refs = np.asarray(references, float)
     if od.ndim != 3 or refs.ndim != 2 or refs.shape[0] not in (3, 4): raise ValueError("od_stack=(energy,y,x), references=(3 or 4,energy)")
     e = np.asarray(energies_eV, float)
@@ -87,7 +107,7 @@ def spectral_r2_map(od_stack: NDArray[np.float64], energies_eV: NDArray[np.float
         kept[winner, yy, xx] = weights[winner, yy, xx]
         weights = kept
     if refs.shape[0] == 3: weights = np.concatenate([weights, np.zeros((1,)+weights.shape[1:])])
-    rgb_y = np.empty((*od.shape[1:], 4), np.float32); rgb_y[..., 0] = np.clip(weights[0] + weights[3], 0, 1); rgb_y[..., 1] = np.clip(weights[1] + weights[3], 0, 1); rgb_y[..., 2] = weights[2]; rgb_y[..., 3] = np.nanmax(weights, axis=0)
+    rgb_y = compose_rgby(weights, channel_colors)
     effective = np.where(active_refs[:, None], r, np.nan)
     return SpectralFitResult(scores, rgb_y, refs, float(r2_floor), normalization,
-                             effective_references=effective)
+                             effective_references=effective, weights=weights)
