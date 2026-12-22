@@ -128,6 +128,29 @@ class ReportWindowTests(unittest.TestCase):
         self.assertEqual(float(selected[-1][0]), 290.0)
         self.assertEqual(float(selected[-1][1]), 1.0)
 
+    def test_map_png_background_follows_the_checkbox(self):
+        from PIL import Image
+        # Blue at weight 0.5, blue at weight 1, unassigned.
+        rgba = np.array([[[0, 0, 1, 0.5], [0, 0, 1, 1], [0, 0, 0, 0]]], float)
+        self.payload["image_sets"] = [{"name": "PTEE-R2", "kind": "map", "data": rgba, "display": None}]
+        window = self.create_window()
+        self.await_preview()
+        for name, checkbox in window._choices.items():
+            checkbox.setChecked(name == "PTEE-R2")
+        self.assertTrue(window.black_background.isChecked())
+        for black in (True, False):
+            window.black_background.setChecked(black)
+            window.export_button.click()
+            self.wait_until(lambda: window.thread is None)
+            image = Image.open(window.exported_paths[0])
+            self.assertEqual(image.mode, "RGB" if black else "RGBA")
+            pixels = np.asarray(image)[0]
+            if black:
+                np.testing.assert_array_equal(pixels, [[0, 0, 128], [0, 0, 255], [0, 0, 0]])
+            else:
+                np.testing.assert_array_equal(pixels[:, 3], [128, 255, 0])
+        self.assertTrue(window.black_background.isEnabled())
+
     def test_no_selected_format_does_not_create_output(self):
         window = self.create_window()
         self.await_preview()

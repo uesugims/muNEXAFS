@@ -30,12 +30,13 @@ class _ReportWorker(QObject):
     progress = Signal(str)
     done = Signal()
 
-    def __init__(self, payload, directory, formats, preview=False):
+    def __init__(self, payload, directory, formats, preview=False, black_background=True):
         super().__init__()
         self.payload = payload
         self.directory = directory
         self.formats = formats
         self.preview = preview
+        self.black_background = black_background
 
     @Slot()
     def run(self):
@@ -72,7 +73,8 @@ class _ReportWorker(QObject):
                     if name in jobs:
                         paths.extend(jobs[name]())
                     elif name in image_sets:
-                        paths.extend(export_image_set(image_sets[name], folder / "images"))
+                        paths.extend(export_image_set(image_sets[name], folder / "images",
+                                                      black_background=self.black_background))
                     # A selected image type with no data for this scan is skipped.
                 except Exception as exc:
                     failures.append(f"{name}: {exc}")
@@ -157,6 +159,16 @@ class ReportWindow(QMainWindow):
                 row.addWidget(box)
             row.addStretch()
             options.addLayout(row)
+        self.black_background = QCheckBox("Black background for map images (as on screen)")
+        self.black_background.setChecked(True)
+        self.black_background.setToolTip(
+            "Checked: PTEE and PCA/SVD map PNGs are opaque on black, exactly as displayed.\n"
+            "Unchecked: they keep their transparency (unassigned pixels show the page behind).")
+        background_row = QHBoxLayout()
+        background_row.addSpacing(108)
+        background_row.addWidget(self.black_background)
+        background_row.addStretch()
+        options.addLayout(background_row)
         root.addLayout(options)
         buttons = QHBoxLayout()
         self.path_label = QLabel(str(self.output_dir))
@@ -216,10 +228,10 @@ class ReportWindow(QMainWindow):
             return
         self.export_button.setEnabled(False)
         self.choose.setEnabled(False)
-        for choice in self._choices.values():
+        for choice in (*self._choices.values(), self.black_background):
             choice.setEnabled(False)
         self.thread = QThread(self)
-        self.worker = _ReportWorker(self.payload, directory, formats, preview)
+        self.worker = _ReportWorker(self.payload, directory, formats, preview, self.black_background.isChecked())
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.progress.connect(self.status.setText)
@@ -259,7 +271,7 @@ class ReportWindow(QMainWindow):
         self.worker = None
         self.export_button.setEnabled(True)
         self.choose.setEnabled(True)
-        for choice in self._choices.values():
+        for choice in (*self._choices.values(), self.black_background):
             choice.setEnabled(True)
         if self._close_pending:
             self.close()

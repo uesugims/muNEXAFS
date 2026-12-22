@@ -390,6 +390,9 @@ R² and rendered as a colour map (`muaxis.processing.fitting.spectral_r2_map`).
    color. The map is recolored without rerunning, and the colors are remembered
    for the next scan.
 7. Press "Save map" to add `PTEE RGBY map` to the main window's layer list.
+8. To export the map as PNG, check "PTEE-R2" under "Raw image folders" in the report
+   window. "Black background for map images" (on by default) makes the PNG match the
+   screen; turn it off to keep transparency.
 
 ---
 

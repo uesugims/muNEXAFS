@@ -109,6 +109,13 @@ def _image_array(array, display: dict | None = None) -> np.ndarray:
     return np.rint(_palette(str(palette))(normalized)[..., :3] * 255).astype(np.uint8)
 
 
+def _over_black(image: np.ndarray) -> np.ndarray:
+    """Flatten a uint8 RGBA image onto black (opaque RGB), as shown on screen."""
+    if image.ndim != 3 or image.shape[-1] != 4:
+        return image
+    return np.rint(image[..., :3] * (image[..., 3:] / 255.0)).astype(np.uint8)
+
+
 @_serialized
 def export_layer_images(layers: list[dict], directory: Path) -> list[Path]:
     """Export one display-faithful PNG per layer, without name collisions."""
@@ -127,12 +134,14 @@ def export_layer_images(layers: list[dict], directory: Path) -> list[Path]:
 
 
 @_serialized
-def export_image_set(image_set: dict, directory: Path) -> list[Path]:
+def export_image_set(image_set: dict, directory: Path, *, black_background: bool = False) -> list[Path]:
     """Export one image type into its own folder.
 
     A ``stack`` set writes one display-faithful PNG per energy frame (named by
     index and energy); a ``map`` set writes the single map image.  ``directory``
     is the parent; a sub-folder named after the set is created inside it.
+    ``black_background`` flattens colour maps onto black, matching the screen;
+    otherwise they keep their transparency.
     """
     from PIL import Image
 
@@ -193,7 +202,8 @@ def export_image_set(image_set: dict, directory: Path) -> list[Path]:
             outputs.append(path)
     else:
         path = folder / f"{_safe_name(name)}.png"
-        Image.fromarray(_image_array(data, display)).save(path)
+        image = _image_array(data, display)
+        Image.fromarray(_over_black(image) if black_background else image).save(path)
         outputs.append(path)
     return outputs
 
