@@ -502,7 +502,7 @@ class MainWindow(QMainWindow):
             self._stack_levels_key = stack_key_before
         if layer_name == "PTEE RGBY map" and self._fitting_result is not None:
             self.frame_edit.setEnabled(False); self.map_palette_combo.setEnabled(False); self.reset_map_levels_button.setEnabled(False)
-            # rgb_y holds premultiplied display colours already in [0, 1].  The
+            # rgb_y holds straight-alpha display colours already in [0, 1].  The
             # image view is shared with the grayscale/map layers, so its item
             # keeps their levels (e.g. OD's ~[0, 3]).  Without an explicit range
             # those levels would scale the colours toward black and the map

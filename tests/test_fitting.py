@@ -91,7 +91,17 @@ class SinglePhaseAssignmentTests(unittest.TestCase):
     def test_standard_colors_reproduce_the_original_rgby_mix(self):
         w = np.random.default_rng(0).random((4, 5, 6))
         old = np.stack([np.clip(w[0] + w[3], 0, 1), np.clip(w[1] + w[3], 0, 1), w[2], w.max(axis=0)], axis=-1)
-        np.testing.assert_allclose(compose_rgby(w), old, atol=1e-6)
+        np.testing.assert_allclose(self._over_black(compose_rgby(w)), old[..., :3], atol=1e-6)
+
+    def test_brightness_equals_the_weight(self):
+        w = np.zeros((4, 1, 4)); w[2, 0] = [1.0, 0.5, 0.25, 0.0]
+        out = compose_rgby(w)
+        np.testing.assert_allclose(self._over_black(out)[0, :, 2], [1.0, 0.5, 0.25, 0.0], atol=1e-6)
+        self.assertEqual(float(out[0, 3, 3]), 0.0)
+
+    @staticmethod
+    def _over_black(rgba):
+        return rgba[..., :3] * rgba[..., 3:]
 
 
 if __name__ == "__main__":

@@ -15,18 +15,26 @@ DEFAULT_CHANNEL_COLORS = CHANNEL_PALETTES["Standard"]
 
 
 def compose_rgby(weights: NDArray[np.float64], colors=DEFAULT_CHANNEL_COLORS) -> NDArray[np.float32]:
-    """Mix (4, y, x) channel weights into an RGBA map with "#rrggbb" colours."""
+    """Mix (4, y, x) channel weights into an RGBA map with "#rrggbb" colours.
+
+    The alpha is straight (not premultiplied), as Qt, PNG and matplotlib expect:
+    over black, a channel of weight w appears at brightness w.  Unassigned
+    pixels are fully transparent.
+    """
     rgb = np.array([[int(c[i:i + 2], 16) / 255 for i in (1, 3, 5)] for c in colors])
     out = np.empty((*weights.shape[1:], 4), np.float32)
-    out[..., :3] = np.clip(np.einsum("cyx,ck->yxk", weights, rgb), 0, 1)
-    out[..., 3] = np.max(weights, axis=0)
+    shown = np.clip(np.einsum("cyx,ck->yxk", weights, rgb), 0, 1)  # colour over black
+    # Overlapping channels can add up to more than the largest single weight.
+    alpha = np.maximum(np.max(weights, axis=0), shown.max(axis=-1))[..., None]
+    out[..., :3] = np.divide(shown, alpha, out=np.zeros_like(shown), where=alpha > 0)
+    out[..., 3:] = alpha
     return out
 
 
 @dataclass(frozen=True, slots=True)
 class SpectralFitResult:
     r2: NDArray[np.float64]          # (reference, y, x)
-    rgb_y: NDArray[np.float32]       # (y, x, 4), premultiplied display colors
+    rgb_y: NDArray[np.float32]       # (y, x, 4) display colors, straight alpha
     references: NDArray[np.float64]  # (reference, energy)
     r2_floor: float
     normalization: str

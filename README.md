@@ -349,7 +349,8 @@ R² and rendered as a colour map (`muaxis.processing.fitting.spectral_r2_map`).
   scores are fractional abundances, lower the score floor when using it. R², SAM and LCF share the
   floor, single-phase and RGBY logic (higher score = better match).
 - A **score floor** clips `[floor, 1]` to `[0, 1]` as each channel's weight. The Y
-  channel is added to R and G to form the displayed colour (premultiplied RGBA).
+  channel is added to R and G to form the displayed colour. The
+  weight is stored as straight alpha, so on black it is the pixel's brightness.
 - **Single-phase assignment** (checkbox): by default a pixel can show a blend of
   channels (a mixture). Enable this to assign each pixel to the single
   highest-scoring reference (winner-take-all), so the map shows one phase per
