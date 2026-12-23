@@ -132,7 +132,8 @@ Segmentation / PTEE(-R²) は選べません）。
   平均スペクトルがプロットされます。ROI は複数置けます。
 - **スペクトル正規化**: プロット下のコンボボックスで `None` / `Each plot min–max`
   / `Two energy values`（E1・E2 の 2 点で規格化）を選択します。
-- **マップの表示調整**: プリマップ表示時はパレット（Jet / Fire / Grayscale）と
+- **マップの表示調整**: プリマップ表示時はパレット（Jet / Fire / Grayscale /
+  Peak energy: 論文のピークマップの配色。280–300 eV に固定）と
   右側ヒストグラムのレベルを調整できます。
 
 ---

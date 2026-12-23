@@ -48,6 +48,7 @@ from .registration_window import RegistrationWindow
 from .premap_window import PreMapWindow
 from .segmentation_window import SegmentationWindow
 from .fitting_window import FittingWindow
+from ..palettes import MAP_PALETTES, PEAK_ENERGY, fixed_levels, peak_energy_stops
 from .multivariate_window import MultivariateWindow
 from .report_window import ReportWindow
 
@@ -356,7 +357,8 @@ class MainWindow(QMainWindow):
         controls_layout.addWidget(self.layer_list)
         controls_layout.addWidget(QLabel("Map color palette"))
         self.map_palette_combo = QComboBox()
-        self.map_palette_combo.addItems(["Jet", "Fire", "Grayscale"])
+        self.map_palette_combo.addItems(MAP_PALETTES)
+        self.map_palette_combo.setToolTip(f"{PEAK_ENERGY}: colors of the published peak maps, fixed to 280–300 eV\n(crimson 288.6 eV, orange 290.4 eV).")
         self.map_palette_combo.setEnabled(False)
         self.map_palette_combo.currentIndexChanged.connect(self._map_palette_changed)
         controls_layout.addWidget(self.map_palette_combo)
@@ -531,9 +533,8 @@ class MainWindow(QMainWindow):
             self.map_palette_combo.setEnabled(True)
             self.reset_map_levels_button.setEnabled(True)
             display = self._premap_display.setdefault(layer_name, {"palette": "Jet", "levels": None})
-            palette_names = {"Jet": 0, "Fire": 1, "Grayscale": 2}
             self._updating_map_display = True
-            self.map_palette_combo.setCurrentIndex(palette_names.get(display["palette"], 0))
+            self.map_palette_combo.setCurrentIndex(MAP_PALETTES.index(display["palette"]) if display["palette"] in MAP_PALETTES else 0)
             self.image_view.setColorMap(_map_colormap(display["palette"]))
             _hide_gradient_ticks(self.image_view)
             image = self._premap_maps[layer_name]
@@ -1178,10 +1179,14 @@ class MainWindow(QMainWindow):
         layer = self.layer_list.currentItem().text() if self.layer_list.currentItem() else ""
         if layer not in self._premap_maps:
             return
-        palette = ["Jet", "Fire", "Grayscale"][index]
-        self._premap_display.setdefault(layer, {"palette": "Jet", "levels": None})["palette"] = palette
+        palette = MAP_PALETTES[index]
+        display = self._premap_display.setdefault(layer, {"palette": "Jet", "levels": None})
+        previous = display["palette"]; display["palette"] = palette
         self.image_view.setColorMap(_map_colormap(palette))
         _hide_gradient_ticks(self.image_view)
+        # The peak-energy colors stand for fixed energies; the others span the data.
+        if not self._updating_map_display and fixed_levels(palette, layer) != fixed_levels(previous, layer):
+            self._reset_map_levels()
         self._persist_scan_session()
 
     def _map_levels_changed(self) -> None:
@@ -1203,9 +1208,11 @@ class MainWindow(QMainWindow):
         if image is None:
             return
         finite = image[np.isfinite(image)]
-        if finite.size == 0:
-            return
-        levels = [float(finite.min()), float(finite.max())]
+        levels = fixed_levels(self._premap_display.get(layer, {}).get("palette", "Jet"), layer)
+        if levels is None:
+            if finite.size == 0:
+                return
+            levels = [float(finite.min()), float(finite.max())]
         self._updating_map_display = True
         self.image_view.setLevels(*levels)
         self._updating_map_display = False
@@ -1710,8 +1717,14 @@ def _fire_colormap() -> pg.ColorMap:
     return pg.ColorMap(positions, colors)
 
 
+def _peak_energy_colormap() -> pg.ColorMap:
+    positions, colors = peak_energy_stops()
+    return pg.ColorMap(positions, np.array(colors, dtype=np.ubyte))
+
+
 def _map_colormap(name: str) -> pg.ColorMap:
-    return {"Jet": _jet_colormap(), "Fire": _fire_colormap(), "Grayscale": _gray_colormap()}.get(
+    return {"Jet": _jet_colormap(), "Fire": _fire_colormap(), "Grayscale": _gray_colormap(),
+            PEAK_ENERGY: _peak_energy_colormap()}.get(
         name, _jet_colormap()
     )
 

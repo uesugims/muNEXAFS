@@ -17,6 +17,8 @@ import unicodedata
 
 import numpy as np
 
+from .palettes import PEAK_ENERGY, peak_energy_stops
+
 PAGE_WIDTH, PAGE_HEIGHT = 960.0, 540.0
 MARGIN, TABLE_FONT_SIZE, LINE_HEIGHT = 32.0, 10.0, 13.0
 PROFILE_BATCH_SIZE = 6
@@ -73,9 +75,14 @@ def _display_limits(data: np.ndarray, display: dict | None = None) -> tuple[floa
 
 
 def _palette(name: str):
-    """Match the viewer's explicit Jet/Fire control points exactly."""
+    """Match the viewer's explicit color control points exactly."""
     from matplotlib.colors import LinearSegmentedColormap
 
+    if name == PEAK_ENERGY:
+        positions, colors = peak_energy_stops()
+        cmap = LinearSegmentedColormap.from_list("peak_energy", list(zip(positions, np.asarray(colors, dtype=float) / 255)), N=256)
+        cmap.set_bad("black")           # white and violet are energies here
+        return cmap
     if name.lower() == "jet":
         positions = [0, .125, .375, .625, .875, 1]
         colors = [(0, 0, 128), (0, 0, 255), (0, 255, 255),
@@ -106,7 +113,10 @@ def _image_array(array, display: dict | None = None) -> np.ndarray:
     palette = (display or {}).get("palette", "Grayscale")
     if str(palette).lower() in ("gray", "grey", "grayscale"):
         return np.rint(normalized * 255).astype(np.uint8)
-    return np.rint(_palette(str(palette))(normalized)[..., :3] * 255).astype(np.uint8)
+    colors = np.rint(_palette(str(palette))(normalized)[..., :3] * 255).astype(np.uint8)
+    if palette == PEAK_ENERGY:
+        colors[~np.isfinite(data)] = 0  # left-out pixels are black, as on screen
+    return colors
 
 
 def _over_black(image: np.ndarray) -> np.ndarray:

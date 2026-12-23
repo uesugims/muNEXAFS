@@ -136,7 +136,8 @@ Segmentation / PTEE(-R²) cannot be chosen until OD has been computed).
   mean spectrum is plotted. Multiple ROIs can be placed.
 - **Spectrum normalization**: the combo box below the plot selects `None` /
   `Each plot min–max` / `Two energy values` (normalize at two energies E1, E2).
-- **Map display**: when a pre-map is shown, the palette (Jet / Fire / Grayscale)
+- **Map display**: when a pre-map is shown, the palette (Jet / Fire / Grayscale /
+  Peak energy, the colors of the published peak maps fixed to 280–300 eV)
   and the levels in the right-hand histogram can be adjusted.
 
 ---
