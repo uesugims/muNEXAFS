@@ -181,7 +181,7 @@ class MultivariateWindow(QMainWindow):
     def __init__(self, energies_eV: np.ndarray, stack: np.ndarray, *, input_source: str = "OD") -> None:
         super().__init__()
         self.energies_eV = energies_eV; self.stack = stack; self.result = None
-        self.setWindowTitle("muNEXAFS — PCA + clustering"); self.resize(1150, 760); self.setMinimumSize(0, 0)
+        self.setWindowTitle(f"muNEXAFS — PCA + clustering (input: {input_source})"); self.resize(1150, 760); self.setMinimumSize(0, 0)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.input_source = input_source
         self.thread = None

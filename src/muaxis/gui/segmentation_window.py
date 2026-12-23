@@ -31,9 +31,9 @@ class SegmentationWindow(QMainWindow):
                  source_label: str, layer_data: dict[str, np.ndarray] | None = None,
                  od_frame: int = 0, saved_groups: dict[str, dict] | None = None,
                  saved_defaults: dict | None = None,
-                 pre_edge_range: tuple[float, float] | None = None) -> None:
+                 pre_edge_range: tuple[float, float] | None = None, input_source: str = "OD") -> None:
         super().__init__()
-        self.pre_edge_range = pre_edge_range
+        self.pre_edge_range = pre_edge_range; self.input_source = input_source
         self.scan, self.od_stack = scan, od_stack
         self.layer_data = layer_data or {source_label: feature_map}
         self.saved_groups = dict(saved_groups or {})
@@ -43,7 +43,7 @@ class SegmentationWindow(QMainWindow):
         self._profiles_by_id: dict[int, np.ndarray] = {}
         self._areas_by_id: dict[int, int] = {}
         self._reviewing_saved = False
-        self.setWindowTitle(f"muNEXAFS — Segmentation ({source_label})"); self.resize(1100, 760)
+        self.setWindowTitle(f"muNEXAFS — Segmentation ({source_label}; input: {input_source})"); self.resize(1100, 760)
         central = QWidget(self); root = QVBoxLayout(central)
 
         review = QHBoxLayout(); review.addWidget(QLabel("Saved label"))
@@ -480,7 +480,7 @@ class SegmentationWindow(QMainWindow):
             "minimum_area_pixels": self.result.minimum_area, "connectivity": 4,
             "frame_index": self.od_slider.value() if self._is_stack_layer(self.source_label) else None,
             "energy_eV": float(self.scan.energies_eV[self.od_slider.value()]) if self._is_stack_layer(self.source_label) else None,
-            "profile_source": "OD (analysis input)",
+            "profile_source": "OD (analysis input)", "input_source": self.input_source,
         })
         ids = list(range(1, len(self.result.areas) + 1))
         self._profiles_by_id = {cluster_id: self.result.mean_profiles[cluster_id - 1]

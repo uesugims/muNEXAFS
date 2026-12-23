@@ -240,28 +240,30 @@ def build_report_payload(window):
         name = "Registered OD" if od is not None else "Registered transmission"
         layer(name, "OD" if od is not None else "Transmission", "Subpixel translation registration",
               registered[frame] if registered is not None else None,
-              {**registration, **common_frame}, stack_profiles(name, registered), "OD" if od is not None else "Transmission")
+              {**{k: v for k, v in registration.items() if k != "shifts_xy"}, **common_frame}, stack_profiles(name, registered), "OD" if od is not None else "Transmission")
     premap = getattr(window, "_premap_config", None) or {}
     denoising_settings = premap.get("multivariate", MISSING)
     if "multivariate" in premap and denoising_settings is None:
         denoising_settings = "Disabled"
     denoised = getattr(window, "_analysis_stack", None)
     source = str(premap.get("source", MISSING))
-    premap_stack = denoised if denoised is not None else (od if source == "OD" else transmission)
+    input_source = premap.get("input_source", source)
+    premap_stack = (denoised if denoised is not None else registered if str(input_source).startswith("Registered")
+                    else od if source == "OD" else transmission)
     if denoised is not None:
-        layer("Low-rank reconstructed input", source, "Noise-reduced analysis input", denoised[frame],
+        layer("Low-rank reconstructed input", input_source, "Noise-reduced analysis input", denoised[frame],
               {"Denoising": denoising_settings, **common_frame},
               stack_profiles("Low-rank reconstructed input", denoised))
     presub = getattr(window, "_presub_stack", None)
     if presub is not None:
-        layer("OD - pre-edge", source, "Pre-edge mean subtracted; values below zero clipped", presub[frame],
+        layer("OD - pre-edge", input_source, "Pre-edge mean subtracted; values below zero clipped", presub[frame],
               {"pre_edge_range_eV": premap.get("pre_edge_range", MISSING), **common_frame},
               stack_profiles("OD - pre-edge", presub))
     for name, image in getattr(window, "_premap_maps", {}).items():
         condition = ("Peak energy within the selected post-edge range" if "Peak" in name else
                      "Sum of post-edge OD minus pre-edge mean; not energy-weighted integration")
         parameters = {**_small(premap), "Denoising": denoising_settings}
-        layer(name, source, condition, image, parameters, stack_profiles(f"{name} input", premap_stack),
+        layer(name, input_source, condition, image, parameters, stack_profiles(f"{name} input", premap_stack),
               display=getattr(window, "_premap_display", {}).get(name, default_display(name)))
 
     segmentation = getattr(window, "_segmentation_config", None) or {}

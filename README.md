@@ -217,6 +217,12 @@ translation (`muaxis.processing.registration.register_translation_stack`).
 > Closing the window after Run without pressing Apply still keeps (and applies)
 > the computed registration.
 
+Every later step (Pre-map, Segmentation, PTEE and its wizard, PCA + clustering) uses the
+registered stack once there is one, also after reopening the scan. The windows and the report
+name their input (`Registered OD` or `OD`). Analysis windows that are open when a registration is
+applied are closed, because they hold the earlier data. The PTEE window points out selected
+endmembers that were made from unregistered data; extract those again.
+
 ---
 
 ### 3. Pre-map generation

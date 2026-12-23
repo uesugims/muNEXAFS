@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout
 from ..processing.endmembers import (CLUSTER_RULES, NORMALIZATIONS, Endmember, ExtractionSettings,
                                      endmember_group, extract_matrix, extract_primary, extract_secondary,
                                      normalize_spectrum)
+from ..palettes import PEAK_ENERGY_LEVELS, peak_energy_stops
 from ..processing.premap import signal_range
 from .fitting_window import resize_to_screen
 
@@ -169,12 +170,18 @@ class _ExtractionPage(QWizardPage):
         self.previous_button = QPushButton("◀ Previous candidate"); self.previous_button.clicked.connect(lambda: self._step(-1))
         self.next_button = QPushButton("Next candidate ▶"); self.next_button.clicked.connect(lambda: self._step(1))
         self.next_button.setToolTip("Skip this cluster (e.g. obvious noise) and use the one with the next highest normalized OD.\nSkipped clusters are recorded with the endmember.")
+        self.clusters_check = QCheckBox("Show clusters"); self.clusters_check.setChecked(True)
+        self.clusters_check.setToolTip("Turn off to see the image alone.")
         self.rank_label = QLabel(); candidates = QHBoxLayout()
         for widget in (self.previous_button, self.rank_label, self.next_button): candidates.addWidget(widget)
-        candidates.addStretch(); root.addLayout(candidates)
+        candidates.addStretch(); candidates.addWidget(self.clusters_check); root.addLayout(candidates)
         body = QHBoxLayout(); root.addLayout(body, 1)
         self.image_plot = pg.PlotWidget(); self.image_plot.setAspectLocked(True); self.image_plot.invertY(True)
         self.image = pg.ImageItem(axisOrder="row-major"); self.overlay = pg.ImageItem(axisOrder="row-major")
+        self.clusters_check.toggled.connect(self.overlay.setVisible)
+        if tolerance:                       # same colors as the peak map in the main window
+            positions, colors = peak_energy_stops()
+            self.image.setColorMap(pg.ColorMap(positions, np.array(colors, np.ubyte)))
         self.image_plot.addItem(self.image); self.image_plot.addItem(self.overlay); body.addWidget(self.image_plot, 1)
         right = QVBoxLayout(); body.addLayout(right, 1)
         self.histogram = pg.PlotWidget(); self.histogram.setLabel("left", "Pixels"); right.addWidget(self.histogram, 1)
@@ -216,11 +223,15 @@ class _ExtractionPage(QWizardPage):
         self.completeChanged.emit()
 
     def _show(self, member: Endmember, settings: ExtractionSettings) -> None:
-        feature = member.feature_map; self.image.setImage(np.nan_to_num(feature, nan=float(np.nanmin(feature))))
-        rgba = np.zeros((*member.region.shape, 4), np.ubyte)
-        rgba[member.clusters > 0] = (0, 220, 220, 130)
+        feature = member.feature_map; rgba = np.zeros((*member.region.shape, 4), np.ubyte)
+        if self.tolerance is not None:
+            # Dim everything but the clusters, so that they keep their peak-map colors.
+            self.image.setImage(feature, levels=PEAK_ENERGY_LEVELS); rgba[member.clusters <= 0] = (0, 0, 0, 170)
+        else:
+            self.image.setImage(np.nan_to_num(feature, nan=float(np.nanmin(feature)))); rgba[member.clusters > 0] = (0, 220, 220, 130)
         rgba[member.excluded] = (150, 150, 150, 170)
-        rgba[member.region] = (*pg.mkColor(self.color).getRgb()[:3], 255)
+        # Cyan does not occur in the peak-map colors, unlike yellow.
+        rgba[member.region] = (0, 255, 255, 255) if self.tolerance is not None else (*pg.mkColor(self.color).getRgb()[:3], 255)
         self.overlay.setImage(rgba, levels=(0, 255)); self.image_plot.autoRange()
         energies = self.owner.energies; low, high = member.threshold
         finite = feature[np.isfinite(feature)]
@@ -247,8 +258,9 @@ class _ExtractionPage(QWizardPage):
         self.spectra.plot(energies, normalize_spectrum(member.spectrum, energies, settings), pen=pg.mkPen(self.color, width=3))
         target = member.parameters["target_peak_eV"]
         self.spectra.addItem(pg.InfiniteLine(target, angle=90, pen=pg.mkPen("#ffffff", style=pg.QtCore.Qt.PenStyle.DashLine)))
-        text = (f"{len(member.candidates)} clusters found (cyan). The endmember is the mean spectrum of "
-                f"{int(member.region.sum())} pixels (highlighted).")
+        found, used = ("not dimmed", "cyan") if self.tolerance is not None else ("cyan", "highlighted")
+        text = (f"{len(member.candidates)} clusters found ({found}). The endmember is the mean spectrum of "
+                f"{int(member.region.sum())} pixels ({used}).")
         sizes = sorted(member.candidate_areas, reverse=True)
         text += " Largest clusters: " + ", ".join(map(str, sizes[:5])) + " pixels."
         chosen = member.parameters.get("selected_cluster")
@@ -310,7 +322,7 @@ class EndmemberWizard(QWizard):
                  input_source: str = "OD", sample_area: tuple[int, int, int, int] | None = None, minimum_signal: float = 0.0, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.energies = np.asarray(energies_eV, float); self.od = np.asarray(od_stack, float); self.input_source = input_source
-        self.setWindowTitle("muNEXAFS — PTEE endmember wizard")
+        self.setWindowTitle(f"muNEXAFS — PTEE endmember wizard (input: {input_source})")
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
         defaults = ExtractionSettings(pre_edge_range=tuple(map(float, pre_edge_range)))
         self.settings_page = _SettingsPage(self, defaults)

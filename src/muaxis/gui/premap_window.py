@@ -14,12 +14,14 @@ from ..processing.multivariate import decompose_stack
 class PreMapWindow(QMainWindow):
     mapsReady = Signal(object)
 
-    def __init__(self, scan: ScanStack, stack: np.ndarray, source_label: str, minimum_signal: float = 0.0) -> None:
+    def __init__(self, scan: ScanStack, stack: np.ndarray, source_label: str, minimum_signal: float = 0.0,
+                 input_source: str | None = None) -> None:
         super().__init__()
         self.scan = scan
         self.stack = stack
         self.source_label = source_label
-        self.setWindowTitle(f"muNEXAFS — Pre-map ({source_label})")
+        self.input_source = input_source or source_label
+        self.setWindowTitle(f"muNEXAFS — Pre-map ({self.input_source})")
         self.resize(440, 320)
         central = QWidget(self)
         layout = QVBoxLayout(central)
@@ -85,6 +87,7 @@ class PreMapWindow(QMainWindow):
             "pre_edge_range": list(pre_edge_range),
             "post_edge_range": list(post_edge_range),
             "source": self.source_label,
+            "input_source": self.input_source,
             "denoised_stack": denoised,
             "multivariate": {"method": method, "components": self.components_spin.value(),
                              "clip_negative": self.clip_negative.isChecked()} if denoised is not None else None,

@@ -112,6 +112,7 @@ class MainWindow(QMainWindow):
         self._od_windows: list[ODWindow] = []
         self._registration_windows: list[RegistrationWindow] = []
         self._registered_stack: np.ndarray | None = None
+        self._registration_result: object | None = None
         self._registration_config: dict | None = None
         self._premap_windows: list[PreMapWindow] = []
         self._premap_maps: dict[str, np.ndarray] = {}
@@ -509,7 +510,10 @@ class MainWindow(QMainWindow):
             # would look blank; pin levels to [0, 1] so it renders at full
             # brightness regardless of the previously shown layer.
             self.image_view.setImage(self._fitting_result.rgb_y, autoLevels=False, autoRange=True, levels=(0.0, 1.0))  # type: ignore[attr-defined]
-            self.frame_label.setText("Map — PTEE RGBY"); self.statusBar().showMessage("PTEE RGBY map"); self._update_spectrum(); return
+            used = str((getattr(self._fitting_result, "analysis_parameters", None) or {}).get("input_source", "not recorded"))
+            old = self._registered_stack is not None and "registered" not in used.lower()
+            self.frame_label.setText("Map — PTEE RGBY" + ("\nMade from unregistered data: run it again" if old else ""))
+            self.statusBar().showMessage(f"PTEE RGBY map | input: {used}"); self._update_spectrum(); return
         if layer_name == "SVD/PCA RGB map" and self._multivariate_result is not None:
             self.frame_edit.setEnabled(False)
             # rgb_map is an RGBA image already in [0, 1].  The image view is
@@ -547,7 +551,7 @@ class MainWindow(QMainWindow):
                 if current_levels is not None:
                     display["levels"] = [float(value) for value in current_levels]
             self.frame_label.setText(f"Map — {layer_name}")
-            self.statusBar().showMessage(f"{layer_name} | color levels adjustable in the right histogram")
+            self.statusBar().showMessage(f"{layer_name} | input: {(self._premap_config or {}).get('input_source', 'not recorded')} | color levels adjustable in the right histogram")
             self._update_spectrum()
             return
         self.frame_edit.setEnabled(True)
@@ -629,15 +633,33 @@ class MainWindow(QMainWindow):
         layer = self.layer_list.currentItem().text() if self.layer_list.currentItem() else ""
         if layer == self._presub_layer_name and self._presub_stack is not None:
             return self._presub_stack
-        if "(OD)" in layer and self._od_result is not None:
-            return self._od_result.optical_density  # type: ignore[attr-defined]
         if layer == "Optical density (OD)" and self._od_result is not None:
             return self._od_result.optical_density  # type: ignore[attr-defined]
+        if "(OD)" in layer or layer in self._premap_maps:
+            return self._base_stack()[0]
         if layer in {"Registered transmission", "Registered OD"} and self._registered_stack is not None:
             return self._registered_stack
         if layer in {"PTEE RGBY map", "SVD/PCA RGB map", "PCA cluster map", "Segmentation labels"} and self._od_result is not None:
-            return self._od_result.optical_density  # type: ignore[attr-defined]
+            return self._base_stack()[0]
         return self.scan.transmission
+
+    def _raw_stack(self) -> np.ndarray:
+        """OD, or transmission before the OD conversion, as measured."""
+        return self._od_result.optical_density if self._od_result is not None else self.scan.transmission  # type: ignore[attr-defined, union-attr]
+
+    def _base_stack(self) -> tuple[np.ndarray, str]:
+        """(stack, name) that every analysis uses: the registered one if there is one."""
+        kind = "OD" if self._od_result is not None else "transmission"
+        if self._registered_stack is not None:
+            return self._registered_stack, f"Registered {kind}"
+        return self._raw_stack(), kind.capitalize() if kind != "OD" else kind
+
+    def _analysis_input(self) -> tuple[np.ndarray, str]:
+        """Like ``_base_stack``, or its low-rank reconstruction if Pre-map made one."""
+        stack, name = self._base_stack()
+        if self._analysis_stack is not None:
+            return self._analysis_stack, f"Low-rank reconstructed {name[0].lower() + name[1:] if name != 'OD' else name}"
+        return stack, name
 
     def _update_spectrum(self) -> None:
         if self.scan is None or self.scan.transmission is None:
@@ -850,7 +872,7 @@ class MainWindow(QMainWindow):
         self._registration_windows.append(viewer)
         # Applying the registration also (re)builds the pre-map with default
         # ranges, so the downstream maps are always in sync with the alignment.
-        viewer.resultReady.connect(lambda result: self._set_registration_result(result, auto_premap=True))
+        viewer.resultReady.connect(lambda result: self._set_registration_result(result, auto_premap=True, source=data_stack))
         viewer.destroyed.connect(lambda: self._registration_window_closed(viewer))
         viewer.show()
         self._rebuild_window_menu()
@@ -877,14 +899,23 @@ class MainWindow(QMainWindow):
         # registration merely because Apply was not clicked.
         if self._closing:
             return
-        if getattr(viewer, "result", None) is not None:
-            self._set_registration_result(viewer.result, auto_premap=True)
+        result = getattr(viewer, "result", None)
+        if result is not None and result is not self._registration_result:   # not applied yet
+            self._set_registration_result(result, auto_premap=True, source=viewer.data_stack)
         self._remove_registration_window(viewer)
         self._persist_scan_session()
 
-    def _set_registration_result(self, result: object, auto_premap: bool = False) -> None:
-        self._registered_stack = result.registered  # type: ignore[attr-defined]
+    def _set_registration_result(self, result: object, auto_premap: bool = False, source: np.ndarray | None = None) -> None:
+        from ..processing.registration import apply_shifts
+        raw = self._raw_stack()
+        self._registration_result = result
+        # The OD may have been (re)computed while the registration window was open.
+        self._registered_stack = (result.registered if source is None or source is raw  # type: ignore[attr-defined]
+                                  else apply_shifts(raw, result.shifts_xy))  # type: ignore[attr-defined]
+        if auto_premap:
+            self._close_analysis_windows()
         self._registration_config = {
+            "shifts_xy": np.asarray(result.shifts_xy, dtype=float).tolist(),  # type: ignore[attr-defined]
             "reference_index": int(result.reference_index),  # type: ignore[attr-defined]
             "reference_mode": str(result.reference_mode),  # type: ignore[attr-defined]
             "upsample_factor": int(result.upsample_factor),  # type: ignore[attr-defined]
@@ -903,6 +934,20 @@ class MainWindow(QMainWindow):
         self._persist_scan_session()
         self._show_frame(self._current_frame)
 
+    def _close_analysis_windows(self) -> None:
+        """Close the windows that still hold the data from before a registration."""
+        closed = False
+        for windows in (self._premap_windows, self._segmentation_windows, self._fitting_windows, self._multivariate_windows):
+            for viewer in list(windows):
+                try:
+                    viewer.close(); closed = True
+                except RuntimeError:            # already deleted by Qt
+                    pass
+            windows.clear()
+        if closed:
+            self._rebuild_window_menu()
+            self.statusBar().showMessage("Analysis windows were closed because their input data changed", 10000)
+
     def _auto_create_premap(self) -> None:
         """Create net-absorption / peak / pre-edge maps from the registered
         stack with default energy ranges (pre-edge = first fifth, post-edge =
@@ -911,7 +956,7 @@ class MainWindow(QMainWindow):
             return
         from ..processing.premap import net_absorption_map, peak_map, pre_edge_subtract
         energies = self.scan.energies_eV
-        source_stack = self._registered_stack
+        source_stack, input_source = self._base_stack()
         source_label = "OD" if self._od_result is not None else "Transmission"
         low, high = float(energies[0]), float(energies[-1])
         split = low + 0.2 * (high - low)
@@ -925,7 +970,7 @@ class MainWindow(QMainWindow):
                 "presub_stack": pre_edge_subtract(source_stack, energies, pre_edge_range),
                 "pre_edge_range": list(pre_edge_range),
                 "post_edge_range": list(post_edge_range),
-                "source": source_label,
+                "source": source_label, "input_source": input_source,
                 "denoised_stack": None,
             })
         except (ValueError, KeyError):
@@ -940,13 +985,9 @@ class MainWindow(QMainWindow):
     def open_premap_window(self) -> None:
         if self.scan is None:
             return
-        if self._od_result is not None:
-            stack = self._od_result.optical_density  # type: ignore[attr-defined]
-            source = "OD"
-        else:
-            stack = self.scan.transmission
-            source = "Transmission"
-        viewer = PreMapWindow(self.scan, stack, source, self._minimum_signal())
+        stack, input_source = self._base_stack()
+        source = "OD" if self._od_result is not None else "Transmission"
+        viewer = PreMapWindow(self.scan, stack, source, self._minimum_signal(), input_source)
         self._premap_windows.append(viewer)
         viewer.mapsReady.connect(self._set_premap_maps)
         viewer.destroyed.connect(lambda: self._child_window_closed("premap", viewer))
@@ -970,7 +1011,7 @@ class MainWindow(QMainWindow):
             "pre_edge_range": list(payload.get("pre_edge_range", [])),
             "post_edge_range": list(payload.get("post_edge_range", [])),
             "minimum_signal": float(payload.get("minimum_signal", 0.0)),
-            "source": source,
+            "source": source, "input_source": str(payload.get("input_source", source)),
         }
         if "multivariate" in payload:
             self._premap_config["multivariate"] = payload["multivariate"]
@@ -998,7 +1039,7 @@ class MainWindow(QMainWindow):
         feature = self._premap_maps.get(layer_name)
         source_label = layer_name if feature is not None else "OD"
         # The energy slider in the window selects a frame from a 3-D stack layer.
-        od_stack = self._analysis_stack if self._analysis_stack is not None else self._od_result.optical_density  # type: ignore[attr-defined]
+        od_stack, input_source = self._analysis_input()
         # Offer a pre-edge-subtracted OD stack alongside raw OD: clustering per
         # chemical composition (the original tool's behaviour) uses OD with the
         # non-resonant baseline removed, not raw OD.  Prefer the stack Pre-map
@@ -1022,7 +1063,7 @@ class MainWindow(QMainWindow):
             self.scan, feature, od_stack, source_label, layer_data,
             od_frame=self._current_frame, saved_groups=saved_groups,
             saved_defaults=self._segmentation_config,
-            pre_edge_range=self._pre_edge_range(),
+            pre_edge_range=self._pre_edge_range(), input_source=input_source,
         )
         self._segmentation_windows.append(viewer)
         viewer.resultReady.connect(self._set_segmentation_result)
@@ -1047,7 +1088,8 @@ class MainWindow(QMainWindow):
         groups = {}
         if isinstance(self._segmentation_config, dict):
             groups = self._segmentation_config.get("saved_groups", {}) or {}
-        viewer = FittingWindow(self.scan.energies_eV, self._analysis_stack if self._analysis_stack is not None else self._od_result.optical_density, groups, pre_edge_range=self._pre_edge_range(), input_source="Low-rank reconstructed OD" if self._analysis_stack is not None else "OD", channel_colors=self._load_channel_colors(), minimum_signal=self._minimum_signal(), image_path=self.scan.header.path.with_name(self.scan.header.path.stem + "_PTEE-R2.png"))  # type: ignore[attr-defined]
+        stack, input_source = self._analysis_input()
+        viewer = FittingWindow(self.scan.energies_eV, stack, groups, pre_edge_range=self._pre_edge_range(), input_source=input_source, channel_colors=self._load_channel_colors(), minimum_signal=self._minimum_signal(), image_path=self.scan.header.path.with_name(self.scan.header.path.stem + "_PTEE-R2.png"))  # type: ignore[attr-defined]
         viewer.channelColorsChanged.connect(self._save_channel_colors)
         viewer.endmembersReady.connect(self._add_endmember_groups)
         self._fitting_windows.append(viewer); viewer.resultReady.connect(self._set_fitting_result); viewer.destroyed.connect(lambda: self._child_window_closed("fitting", viewer)); viewer.show(); self._rebuild_window_menu()
@@ -1097,10 +1139,8 @@ class MainWindow(QMainWindow):
     def open_multivariate_window(self) -> None:
         if self.scan is None:
             return
-        stack = self._analysis_stack
-        if stack is None:
-            stack = self._od_result.optical_density if self._od_result is not None else self.scan.transmission  # type: ignore[attr-defined]
-        viewer = MultivariateWindow(self.scan.energies_eV, stack, input_source="Low-rank reconstructed OD" if self._analysis_stack is not None else ("OD" if self._od_result is not None else "Transmission"))
+        stack, input_source = self._analysis_input()
+        viewer = MultivariateWindow(self.scan.energies_eV, stack, input_source=input_source)
         self._multivariate_windows.append(viewer)
         viewer.resultReady.connect(self._set_multivariate_result)
         viewer.destroyed.connect(lambda: self._multivariate_windows.remove(viewer) if viewer in self._multivariate_windows else None)
@@ -1224,6 +1264,8 @@ class MainWindow(QMainWindow):
 
     def _set_od_result(self, result: object) -> None:
         self._od_result = result
+        if self._registered_stack is not None:
+            self._realign_after_od_change()
         if not self.layer_list.findItems("Optical density (OD)", Qt.MatchFlag.MatchExactly):
             self.layer_list.addItem("Optical density (OD)")
         self.layer_list.setEnabled(True)
@@ -1233,6 +1275,19 @@ class MainWindow(QMainWindow):
         self.fitting_action.setEnabled(True)
         self.multivariate_action.setEnabled(True)
         self._persist_scan_session()
+
+    def _realign_after_od_change(self) -> None:
+        """Align the new OD with the shifts already found and rebuild the maps."""
+        from ..processing.registration import apply_shifts
+        self._close_analysis_windows()
+        self._registered_stack = apply_shifts(self._raw_stack(), self._registration_config["shifts_xy"])  # type: ignore[index]
+        # Layers named after the transmission no longer have data behind them.
+        for name in ("Registered transmission", *self._premap_maps, self._presub_layer_name):
+            for item in self.layer_list.findItems(name or "", Qt.MatchFlag.MatchExactly):
+                self.layer_list.takeItem(self.layer_list.row(item))
+        if not self.layer_list.findItems("Registered OD", Qt.MatchFlag.MatchExactly):
+            self.layer_list.addItem("Registered OD")
+        self._auto_create_premap()
 
     def _set_od_roi(self, bounds: object) -> None:
         if isinstance(bounds, (list, tuple)) and len(bounds) == 4:
@@ -1254,6 +1309,7 @@ class MainWindow(QMainWindow):
         self._od_result = None
         self._od_roi_bounds = None
         self._registered_stack = None
+        self._registration_result = None
         self._registration_config = None
         self._premap_maps = {}
         self._analysis_stack = None
@@ -1442,14 +1498,16 @@ class MainWindow(QMainWindow):
         registration = state.get("registration")
         if isinstance(registration, dict) and self.scan.transmission is not None:
             try:
-                from ..processing.registration import register_translation_stack
-                source = self._od_result.optical_density if self._od_result is not None else self.scan.transmission
-                result = register_translation_stack(
-                    source,
-                    reference_index=int(registration.get("reference_index", 0)),
-                    upsample_factor=int(registration.get("upsample_factor", 10)),
-                    reference_mode=str(registration.get("reference_mode", "fixed")),
-                )
+                from ..processing.registration import RegistrationResult, apply_shifts, register_translation_stack
+                source = self._raw_stack()
+                settings = {"reference_index": int(registration.get("reference_index", 0)),
+                            "upsample_factor": int(registration.get("upsample_factor", 10)),
+                            "reference_mode": str(registration.get("reference_mode", "fixed"))}
+                shifts = registration.get("shifts_xy")
+                if shifts is not None:
+                    result = RegistrationResult(apply_shifts(source, shifts), np.asarray(shifts, dtype=float), **settings)
+                else:                       # saved before the shifts were recorded
+                    result = register_translation_stack(source, **settings)
                 self._set_registration_result(result)
             except (TypeError, ValueError):
                 pass
@@ -1457,9 +1515,16 @@ class MainWindow(QMainWindow):
         if isinstance(premap, dict) and self.scan.transmission is not None:
             try:
                 from ..processing.premap import net_absorption_map, peak_map, pre_edge_subtract
-                source = self._od_result.optical_density if self._od_result is not None else self.scan.transmission
-                if isinstance(premap.get("denoised_stack"), list):
+                source, input_source = self._base_stack()
+                denoised = isinstance(premap.get("denoised_stack"), list)
+                if denoised and premap.get("input_source", "OD" if self._od_result is not None else "Transmission") == input_source:
                     source = np.asarray(premap["denoised_stack"], dtype=float)
+                elif denoised:              # saved from unregistered data: repeat the reconstruction
+                    from ..processing.multivariate import decompose_stack
+                    settings = premap.get("multivariate") or {}
+                    source = decompose_stack(source, int(settings["components"]), settings["method"]).reconstructed
+                    if settings.get("clip_negative"):
+                        source = np.maximum(source, 0.0)
                 source_label = str(premap.get("source", "Transmission"))
                 pre_edge_range = tuple(float(v) for v in premap["pre_edge_range"])
                 post_edge_range = tuple(float(v) for v in premap["post_edge_range"])
@@ -1469,8 +1534,8 @@ class MainWindow(QMainWindow):
                     "minimum_signal": float(premap.get("minimum_signal", 0.0)),
                     "presub_stack": pre_edge_subtract(source, self.scan.energies_eV, pre_edge_range),
                     "pre_edge_range": list(pre_edge_range), "post_edge_range": list(post_edge_range),
-                    "source": source_label,
-                    "denoised_stack": source if isinstance(premap.get("denoised_stack"), list) else None,
+                    "source": source_label, "input_source": input_source,
+                    "denoised_stack": source if denoised else None,
                     **({"multivariate": premap["multivariate"]} if "multivariate" in premap else {}),
                 })
             except (KeyError, TypeError, ValueError):

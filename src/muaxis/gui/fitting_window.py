@@ -1,6 +1,7 @@
 """RGBY reference-spectrum R² fitting window."""
 from __future__ import annotations
 from dataclasses import replace
+from html import escape
 from pathlib import Path
 import numpy as np
 import pyqtgraph as pg
@@ -19,6 +20,16 @@ def resize_to_screen(window: QWidget, width: int, height: int) -> None:
         width, height = min(width, area.width() - 40), min(height, area.height() - 60)  # room for the title bar
     window.resize(width, height)
 
+def _blurred(data: np.ndarray, radius: float) -> np.ndarray:
+    """Gaussian blur of every frame.  Missing values (the edges of registered
+    frames) stay missing but do not spread to their neighbors."""
+    finite = np.isfinite(data)
+    if finite.all():
+        return gaussian_filter(data, sigma=(0, radius, radius))
+    smooth = gaussian_filter(np.where(finite, data, 0.0), sigma=(0, radius, radius))
+    weight = gaussian_filter(finite.astype(float), sigma=(0, radius, radius))
+    return np.divide(smooth, weight, out=np.full(data.shape, np.nan), where=finite)
+
 class FittingWindow(QMainWindow):
     resultReady = Signal(object)
     endmembersReady = Signal(object)  # {label: saved segmentation group}
@@ -32,6 +43,7 @@ class FittingWindow(QMainWindow):
         root = QVBoxLayout(); self.labels=[]; self.profiles=[]; self.color_buttons=[]
         left = QVBoxLayout(); right = QVBoxLayout()
         self.wizard=None; self.wizard_button=QPushButton("Endmember wizard…"); self.wizard_button.setToolTip("Extract the endmembers automatically from two target peaks."); self.wizard_button.clicked.connect(self.open_wizard); right.addWidget(self.wizard_button)
+        self.input_label=QLabel(); self.input_label.setWordWrap(True); self.input_label.setTextFormat(Qt.TextFormat.RichText)
         for color in self.colors:
             channel=QLabel(color); channel.setFixedWidth(12); label=QComboBox(); label.setMinimumWidth(0); label.addItem("None"); label.addItems(list(self.groups)); profile=QComboBox(); profile.setMinimumWidth(0); self.labels.append(label); self.profiles.append(profile); index=len(self.labels)-1; label.currentTextChanged.connect(lambda _, i=index: self._profiles_changed(i)); profile.currentIndexChanged.connect(self._plot_refs); button=pg.ColorButton(color=channel_colors[index]); button.colorDialog.setOption(QColorDialog.ColorDialogOption.ShowAlphaChannel, False); button.setToolTip(f"Display color of the {color} channel"); button.sigColorChanged.connect(self._colors_changed); self.color_buttons.append(button); channel_row=QHBoxLayout(); channel_row.addWidget(channel); channel_row.addWidget(button, 1); right.addLayout(channel_row); right.addWidget(label); right.addWidget(profile)
         # Channel colours are display only: changing them recolours the finished map
@@ -77,7 +89,7 @@ class FittingWindow(QMainWindow):
         self.plot=pg.PlotWidget(title="Reference profiles (RGBY)"); self.plot.setMinimumSize(0,0); self.plot.setLabel("bottom","Energy",units="eV"); self.plot.setLabel("left","OD")
         self.map=pg.ImageView(view=pg.PlotItem()); self.map.setMinimumSize(0,0); self.map.ui.roiBtn.hide(); self.map.ui.menuBtn.hide()
         self.od_background=pg.ImageItem(axisOrder="row-major"); self.od_background.setZValue(self.map.getImageItem().zValue()-1); self.od_background.setVisible(False); self.map.getView().addItem(self.od_background)
-        self.view_splitter=QSplitter(Qt.Orientation.Vertical); self.view_splitter.addWidget(self.plot); self.view_splitter.addWidget(self.map); self.view_splitter.setSizes([280,420]); self.view_splitter.setStretchFactor(0,2); self.view_splitter.setStretchFactor(1,3); left.addWidget(self.view_splitter,1); self.status=QLabel("Select references and Run"); left.addWidget(self.status)
+        self.view_splitter=QSplitter(Qt.Orientation.Vertical); self.view_splitter.addWidget(self.plot); self.view_splitter.addWidget(self.map); self.view_splitter.setSizes([280,420]); self.view_splitter.setStretchFactor(0,2); self.view_splitter.setStretchFactor(1,3); left.addWidget(self.input_label); left.addWidget(self.view_splitter,1); self.status=QLabel("Select references and Run"); left.addWidget(self.status)
         # The controls scroll, so their height does not limit how small the window
         # can be; Run and Save stay visible below them.
         for combo in (*self.labels, *self.profiles, self.palette_combo, self.norm, self.norm_lo, self.norm_hi, self.classifier):
@@ -165,7 +177,18 @@ class FittingWindow(QMainWindow):
         self.status.setText("Map colors updated"); self.resultReady.emit(self.result)
     def _profiles_changed(self, i):
         self.profiles[i].clear(); group=self.groups.get(self.labels[i].currentText(), {}); ids=group.get("cluster_ids", []) if self.labels[i].currentText() != "None" else []; prof=group.get("profiles", []) if self.labels[i].currentText() != "None" else []
-        self.profiles[i].addItems([str(x) for x in ids]); self._plot_refs()
+        self.profiles[i].addItems([str(x) for x in ids]); self._plot_refs(); self._update_input_label()
+    def _update_input_label(self):
+        """Name the input data and warn about selected endmembers made from other data."""
+        text = f"Input: <b>{self.input_source}</b>"
+        if "registered" in self.input_source.lower():
+            old = sorted({c.currentText() for c in self.labels if c.currentText() in self.groups and "registered" not in
+                          str((self.groups[c.currentText()].get("analysis_parameters") or {}).get("input_source", "")).lower()})
+            if old:
+                text += f' — <span style="color:#d04000">made from unregistered data, extract again: {", ".join(map(escape, old))}</span>'
+        else:
+            text += " (not registered)"
+        self.input_label.setText(text)
     def _selected_refs(self):
         out=[]
         for label, profile in zip(self.labels,self.profiles):
@@ -242,7 +265,7 @@ class FittingWindow(QMainWindow):
         data, refs, norm = self._prepare(self.od_stack, refs)
         try: radius=max(0.0,float(self.blur_radius.text()))
         except ValueError: radius=2.0
-        if self.blur_check.isChecked() and radius > 0: data=gaussian_filter(data,sigma=(0,radius,radius))
+        if self.blur_check.isChecked() and radius > 0: data=_blurred(data, radius)
         classifier = ("R2", "SAM", "LCF")[self.classifier.currentIndex()]
         parameters = {
             "input_source": self.input_source,
