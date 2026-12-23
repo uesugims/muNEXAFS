@@ -31,13 +31,15 @@ def _blurred(data: np.ndarray, radius: float) -> np.ndarray:
     weight = gaussian_filter(finite.astype(float), sigma=(0, radius, radius))
     return np.divide(smooth, weight, out=np.full(data.shape, np.nan), where=finite)
 
+CLASSIFIERS = ("R2", "SAM", "LCF")  # in the order of the pull-down
+
 class FittingWindow(QMainWindow):
     resultReady = Signal(object)
     endmembersReady = Signal(object)  # {label: saved segmentation group}
     endmembersCleared = Signal(object)  # [label, ...] deleted by the user
     channelColorsChanged = Signal(object)  # tuple of four "#rrggbb"
     colors = ("R", "G", "B", "Y")
-    def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD", channel_colors=DEFAULT_CHANNEL_COLORS, minimum_signal: float = 0.0, image_path: Path | None = None) -> None:
+    def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD", channel_colors=DEFAULT_CHANNEL_COLORS, minimum_signal: float = 0.0, image_path: Path | None = None, previous: object | None = None) -> None:
         super().__init__(); self.setMinimumSize(0, 0); self.setMinimumWidth(0); self.energies_eV, self.od_stack, self.groups = energies_eV, od_stack, profile_groups; self.pre_edge_range = pre_edge_range; self.result = None
         self.setWindowTitle("muNEXAFS — Peak-Targeted Endmember Extraction (PTEE, + R2 RGBY)")
         self.input_source = input_source; self.minimum_signal = minimum_signal
@@ -45,7 +47,7 @@ class FittingWindow(QMainWindow):
         root = QVBoxLayout(); self.labels=[]; self.profiles=[]; self.color_buttons=[]
         left = QVBoxLayout(); right = QVBoxLayout()
         self.wizard=None; self.wizard_button=QPushButton("Endmember wizard…"); self.wizard_button.setToolTip("Extract the endmembers automatically from two target peaks."); self.wizard_button.clicked.connect(self.open_wizard); wizard_row=QHBoxLayout(); wizard_row.addWidget(self.wizard_button)
-        self._selection=None; self.clear_button=QPushButton("Clear endmembers…"); self.clear_button.setToolTip("Choose saved endmembers to delete from this scan."); self.clear_button.clicked.connect(self.clear_endmembers); wizard_row.addWidget(self.clear_button); right.addLayout(wizard_row)
+        self._kept_settings=None; self.clear_button=QPushButton("Clear endmembers…"); self.clear_button.setToolTip("Choose saved endmembers to delete from this scan."); self.clear_button.clicked.connect(self.clear_endmembers); wizard_row.addWidget(self.clear_button); right.addLayout(wizard_row)
         self.input_label=QLabel(); self.input_label.setWordWrap(True); self.input_label.setTextFormat(Qt.TextFormat.RichText)
         for color in self.colors:
             channel=QLabel(color); channel.setFixedWidth(12); label=QComboBox(); label.setMinimumWidth(0); label.addItem("None"); label.addItems(list(self.groups)); profile=QComboBox(); profile.setMinimumWidth(0); self.labels.append(label); self.profiles.append(profile); index=len(self.labels)-1; label.currentTextChanged.connect(lambda _, i=index: self._profiles_changed(i)); profile.currentIndexChanged.connect(self._plot_refs); button=pg.ColorButton(color=channel_colors[index]); button.colorDialog.setOption(QColorDialog.ColorDialogOption.ShowAlphaChannel, False); button.setToolTip(f"Display color of the {color} channel"); button.sigColorChanged.connect(self._colors_changed); self.color_buttons.append(button); channel_row=QHBoxLayout(); channel_row.addWidget(channel); button.setFixedWidth(40); label.setToolTip("Endmember or segmentation"); profile.setToolTip("Cluster number"); channel_row.addWidget(button); channel_row.addWidget(label, 3); channel_row.addWidget(profile, 1); right.addLayout(channel_row)
@@ -112,21 +114,77 @@ class FittingWindow(QMainWindow):
         central=QWidget(); central.setMinimumSize(0,0); central.setLayout(root); self.setCentralWidget(central); resize_to_screen(self, 1100, 760)
         self._update_overlay()
         for i in range(4): self._profiles_changed(i)
+        if previous is not None: self.restore_result(previous)
+    def restore_result(self, result):
+        """Show a saved map and set every control to the conditions it was made with."""
+        p = getattr(result, "analysis_parameters", None) or {}
+        channels = p.get("channels") or {}; missing = []
+        for color, button, label, profile in zip(self.colors, self.color_buttons, self.labels, self.profiles):
+            saved = channels.get(color) or {}
+            if saved.get("color"):
+                blocked = button.blockSignals(True); button.setColor(saved["color"]); button.blockSignals(blocked)
+            name, cluster = saved.get("label") or "None", saved.get("cluster_id")
+            index = max(0, label.findText(name)); label.setCurrentIndex(index)
+            number = profile.findText(str(cluster)) if cluster is not None else 0
+            if index == 0 and name == "None": continue
+            if index == 0 or number < 0:          # deleted or replaced since then: do not guess another
+                label.setCurrentIndex(0); missing.append(f"{color}: {name}"); continue
+            profile.setCurrentIndex(number)
+        self._sync_palette_combo()
+        if p.get("pre_edge_range_eV"): self.pre_edge_range = tuple(map(float, p["pre_edge_range_eV"]))
+        self._select_text(self.norm, p.get("profile_normalization"))
+        if p.get("normalization_band_eV"): self._set_band(p["normalization_band_eV"])
+        if p.get("classifier") in CLASSIFIERS: self.classifier.setCurrentIndex(CLASSIFIERS.index(p["classifier"]))
+        if p.get("r2_floor") is not None: self.floor.setValue(float(p["r2_floor"]))
+        self.single_phase_check.setChecked(bool(p.get("single_phase_assignment", False)))
+        if "gaussian_blur" in p:
+            self.blur_check.setChecked(bool(p["gaussian_blur"]))
+            if p["gaussian_blur"]: self.blur_radius.setText(f"{float(p.get('gaussian_sigma_pixels', 0.7)):g}")
+        self._plot_refs(); self._update_input_label()
+        text = "Previous map and settings loaded"
+        rgb = np.asarray(result.rgb_y)
+        if rgb.shape[:2] == self.od_stack.shape[1:]:
+            self.result = result; self.save.setEnabled(True); self.save_png.setEnabled(True)
+            self.map.setImage(rgb, autoLevels=False, autoRange=True, levels=(0.0, 1.0))
+        else:
+            text = "Previous settings loaded"
+        source = p.get("input_source")
+        if not channels: text = "Previous map loaded. Its settings were not recorded: choose the references and press Run"
+        elif source != self.input_source: text += f". The map was made from {source or 'unrecorded input'}: press Run to update it"
+        if missing: text += ". No longer saved: " + ", ".join(missing)
+        self.status.setText(text)
+    @staticmethod
+    def _select_text(combo, text):
+        index = combo.findText(str(text))
+        if index >= 0: combo.setCurrentIndex(index)
+    def _set_band(self, band):
+        energies = np.asarray(self.energies_eV, float)
+        for combo, value in zip((self.norm_lo, self.norm_hi), sorted(band)):
+            combo.setCurrentIndex(int(np.argmin(np.abs(energies - value))))
     def open_wizard(self):
         from .endmember_wizard import EndmemberWizard
         if self.wizard is not None and self.wizard.isVisible():
             self.wizard.raise_(); self.wizard.activateWindow(); return
         area, signal = self._last_selection()
-        self.wizard = EndmemberWizard(self.energies_eV, self.od_stack, self._pre_range(), input_source=self.input_source, sample_area=area, minimum_signal=signal, parent=self)
+        self.wizard = EndmemberWizard(self.energies_eV, self.od_stack, self._pre_range(), input_source=self.input_source, sample_area=area, minimum_signal=signal, previous=self._last_settings(), parent=self)
         self.wizard.endmembersReady.connect(self._add_endmembers); self.wizard.show()
     def _last_selection(self):
-        """(sample area, minimum signal) of the most recent wizard endmember, offered again
-        on the next run; before the first run, the minimum signal of the peak map."""
-        for group in reversed(list(self.groups.values())):
-            settings = (group.get("analysis_parameters") or {}).get("wizard_settings")
-            if settings:
-                return settings.get("sample_area"), float(settings.get("minimum_signal") or 0.0)
-        return self._selection or (None, self.minimum_signal)
+        """(sample area, minimum signal) of the last wizard run; before the first run,
+        the minimum signal of the peak map."""
+        settings = self._last_settings()
+        if settings is None: return None, self.minimum_signal
+        return settings.get("sample_area"), float(settings.get("minimum_signal") or 0.0)
+    def _last_settings(self):
+        """Wizard settings offered again on the next run: those of the endmembers in
+        use, otherwise of the most recent ones.  The last endmember of a run is taken,
+        because only it knows the candidates chosen on every page."""
+        used = {combo.currentText() for combo in self.labels}
+        groups = list(self.groups.items())
+        for name, group in [g for g in reversed(groups) if g[0] in used] + groups[::-1]:
+            parameters = group.get("analysis_parameters") or {}
+            if parameters.get("wizard_settings"):
+                return {**parameters["wizard_settings"], "input_source": parameters.get("input_source")}
+        return self._kept_settings
     def endmember_items(self):
         """Entries of the clear dialog; outdated = made before the registration."""
         registered = "registered" in self.input_source.lower()
@@ -143,7 +201,7 @@ class FittingWindow(QMainWindow):
             self.status.setText(f"Deleted {len(labels)} endmember{'' if len(labels) == 1 else 's'}")
     def remove_groups(self, labels):
         """Forget saved endmembers; channels that used them become None."""
-        self._selection = self._last_selection()       # still offered by the next wizard run
+        self._kept_settings = self._last_settings()    # still offered by the next wizard run
         self.groups = {k: v for k, v in self.groups.items() if k not in set(labels)}
         for combo in self.labels:
             if combo.currentText() in labels: combo.setCurrentText("None")
@@ -155,9 +213,7 @@ class FittingWindow(QMainWindow):
         normalization for mapping as for the extraction."""
         self.pre_edge_range = settings.pre_edge_range
         self.norm.setCurrentText(settings.normalization)
-        energies = np.asarray(self.energies_eV, float)
-        for combo, value in zip((self.norm_lo, self.norm_hi), sorted(settings.band)):
-            combo.setCurrentIndex(int(np.argmin(np.abs(energies - value))))
+        self._set_band(settings.band)
         added = {}; self.groups = dict(self.groups)
         for channel, name, group in entries:
             label, number = name, 2
@@ -201,6 +257,8 @@ class FittingWindow(QMainWindow):
         self._sync_palette_combo(); self._plot_refs(); colors = self.channel_colors(); self.channelColorsChanged.emit(colors)
         if self.result is None:
             return
+        if getattr(self.result, "weights", None) is None:     # a map from the saved session
+            self.status.setText("Press Run to draw the map in the new colors"); return
         parameters = dict(self.result.analysis_parameters)
         parameters["channels"] = {c: {**parameters["channels"][c], "color": colors[i]} for i, c in enumerate(self.colors)}
         self.result = replace(self.result, rgb_y=compose_rgby(self.result.weights, colors), analysis_parameters=parameters)
@@ -297,7 +355,7 @@ class FittingWindow(QMainWindow):
         try: radius=max(0.0,float(self.blur_radius.text()))
         except ValueError: radius=2.0
         if self.blur_check.isChecked() and radius > 0: data=_blurred(data, radius)
-        classifier = ("R2", "SAM", "LCF")[self.classifier.currentIndex()]
+        classifier = CLASSIFIERS[self.classifier.currentIndex()]
         parameters = {
             "input_source": self.input_source,
             "profile_normalization": self.norm.currentText(),

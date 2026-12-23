@@ -302,6 +302,40 @@ class WizardTests(unittest.TestCase):
         for button in (self.win.run, self.win.save, self.win.save_png):                    # not hidden by scrolling
             self.assertTrue(self.win.rect().contains(button.mapTo(self.win, button.rect().bottomRight())))
 
+    def test_reopening_restores_the_map_its_settings_and_the_wizard(self):
+        from muaxis.report_data import result_from_record, result_to_record
+        self.win.open_wizard(); wizard = self.win.wizard; wizard.restart()
+        wizard.settings_page.band_low.setValue(290.0); wizard.next(); wizard.next()
+        wizard.primary_page.min_area.setValue(12); wizard.primary_page.next_button.click()
+        wizard.next(); wizard.secondary_page.max_area.setValue(500); wizard.next(); wizard.accept()
+        f = self.win; f.floor.setValue(0.8); f.classifier.setCurrentIndex(1); f.single_phase_check.setChecked(True)
+        f.blur_radius.setText("0.4"); f.color_buttons[2].setColor("#55aaff"); f.run_fit()
+        record = json.loads(json.dumps(result_to_record(f.result, "fitting")))
+        groups = json.loads(json.dumps(f.groups)); emitted, colors = [], []
+        def reopen(groups, source="OD"):
+            new = FittingWindow(self.e, self.od, groups, input_source=source, previous=result_from_record(record, "fitting"))
+            new.resultReady.connect(emitted.append); new.channelColorsChanged.connect(colors.append); self.addCleanup(new.close)
+            return new
+        new = reopen(groups)
+        self.assertEqual([c.currentText() for c in new.labels], [c.currentText() for c in f.labels])
+        self.assertEqual(new.channel_colors(), f.channel_colors()); self.assertIn("loaded", new.status.text())
+        self.assertTrue(new.save_png.isEnabled()); self.assertFalse(new.shown_image().isNull()); self.assertEqual((emitted, colors), ([], []))
+        np.testing.assert_allclose(new.result.rgb_y, f.result.rgb_y)
+        new.color_buttons[0].setColor("#00ffff"); self.assertIn("Press Run", new.status.text())
+        new.color_buttons[0].setColor("#ff0000"); new.run_fit()                               # same conditions, same map
+        np.testing.assert_allclose(new.result.rgb_y, f.result.rgb_y); self.assertEqual(new.result.analysis_parameters, f.result.analysis_parameters)
+        new.open_wizard(); again = new.wizard; self.addCleanup(again.close)
+        self.assertEqual(again.settings(), wizard.settings()); self.assertEqual(again.settings().primary_rank, 2)
+        again.restart(); again.next(); again.next(); self.assertEqual(again.primary_page.rank, 2)
+        again.primary_page.min_area.setValue(5); self.assertEqual(again.primary_page.rank, 1)
+        again.settings_page.reset(); self.assertEqual(again.settings().band, (291.0, 292.0))
+        other = reopen(groups, "Registered OD"); self.assertIn("made from OD", other.status.text())
+        other.open_wizard(); self.addCleanup(other.wizard.close); self.assertEqual(other.wizard.settings().primary_rank, 1)
+        kept, record["analysis_parameters"] = record["analysis_parameters"], {}
+        self.assertIn("not recorded", reopen(groups).status.text()); record["analysis_parameters"] = kept
+        matrix = f.labels[2].currentText(); groups.pop(matrix)
+        partly = reopen(groups); self.assertEqual(partly.labels[2].currentText(), "None"); self.assertIn(matrix, partly.status.text())
+
     def test_maximum_size_control(self):
         self.win.open_wizard(); wizard = self.win.wizard; wizard.restart(); wizard.next(); wizard.next()
         page = wizard.primary_page

@@ -1113,7 +1113,7 @@ class MainWindow(QMainWindow):
         if isinstance(self._segmentation_config, dict):
             groups = self._segmentation_config.get("saved_groups", {}) or {}
         stack, input_source = self._analysis_input()
-        viewer = FittingWindow(self.scan.energies_eV, stack, groups, pre_edge_range=self._pre_edge_range(), input_source=input_source, channel_colors=self._load_channel_colors(), minimum_signal=self._minimum_signal(), image_path=self.scan.header.path.with_name(self.scan.header.path.stem + "_PTEE-R2.png"))  # type: ignore[attr-defined]
+        viewer = FittingWindow(self.scan.energies_eV, stack, groups, pre_edge_range=self._pre_edge_range(), input_source=input_source, channel_colors=self._load_channel_colors(), minimum_signal=self._minimum_signal(), image_path=self.scan.header.path.with_name(self.scan.header.path.stem + "_PTEE-R2.png"), previous=self._fitting_result)  # type: ignore[attr-defined]
         viewer.channelColorsChanged.connect(self._save_channel_colors)
         viewer.endmembersReady.connect(self._add_endmember_groups)
         viewer.endmembersCleared.connect(self._remove_endmember_groups)

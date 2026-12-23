@@ -394,6 +394,10 @@ R² and rendered as a colour map (`muaxis.processing.fitting.spectral_r2_map`).
      the total carbon amount; averaging several energies suppresses the photon
      noise that a single normalization energy would carry).
 
+**Reopening**: if the scan already has a PTEE map, the window opens with that map and the
+settings it was made with (endmembers, colors, normalization, classifier, score floor, blur).
+The wizard likewise starts from the settings of its previous run.
+
 **Endmember wizard**
 
 If no endmember is saved yet, opening PTEE starts a wizard (also available from the

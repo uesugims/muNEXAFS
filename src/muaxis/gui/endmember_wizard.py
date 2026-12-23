@@ -63,14 +63,15 @@ class _SettingsPage(QWizardPage):
         self.matrix_min.setEnabled(self.matrix_check.isChecked())
 
     def reset(self) -> None:
-        d = self.defaults
+        self.show_settings(self.defaults); self.matrix_check.setChecked(True)
+
+    def show_settings(self, d: ExtractionSettings) -> None:
         for box, value in ((self.primary, d.primary_eV), (self.secondary, d.secondary_eV),
                            (self.band_low, d.band[0]), (self.band_high, d.band[1]),
                            (self.pre_low, d.pre_edge_range[0]), (self.pre_high, d.pre_edge_range[1]),
                            (self.matrix_min, d.matrix_min_eV)):
             box.setValue(value)
         self.normalization.setCurrentText(d.normalization); self.rule.setCurrentText(d.cluster_rule)
-        self.matrix_check.setChecked(True)
 
 
 class _AreaPage(QWizardPage):
@@ -199,14 +200,17 @@ class _ExtractionPage(QWizardPage):
     def _step(self, change: int) -> None:
         self.rank += change; self.recalculate()
 
+    def ranking_key(self, settings: ExtractionSettings) -> dict:
+        """Only the settings that affect this page's ranking."""
+        other = "secondary_" if self.tolerance is not None else "primary_"
+        return {k: v for k, v in vars(settings).items() if not k.startswith((other, "matrix_")) and not k.endswith("_rank")}
+
     def recalculate(self, *_: object) -> None:
         for plot in (self.histogram, self.spectra):
             plot.clear()
         self.image.clear(); self.overlay.clear(); self.member = None
         settings = self.owner.settings()
-        # Only settings that affect this page's ranking count.
-        other = "secondary_" if self.tolerance is not None else "primary_"
-        key = {k: v for k, v in vars(settings).items() if not k.startswith((other, "matrix_")) and not k.endswith("_rank")}
+        key = self.ranking_key(settings)
         if key != self._ranking_key:
             self._ranking_key, self.rank = key, 1
         settings = replace(settings, **{("primary_rank" if self.tolerance is not None else "secondary_rank"): self.rank})
@@ -319,7 +323,7 @@ class EndmemberWizard(QWizard):
     endmembersReady = Signal(object, object)
 
     def __init__(self, energies_eV, od_stack, pre_edge_range: tuple[float, float], *,
-                 input_source: str = "OD", sample_area: tuple[int, int, int, int] | None = None, minimum_signal: float = 0.0, parent: QWidget | None = None) -> None:
+                 input_source: str = "OD", sample_area: tuple[int, int, int, int] | None = None, minimum_signal: float = 0.0, previous: dict | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.energies = np.asarray(energies_eV, float); self.od = np.asarray(od_stack, float); self.input_source = input_source
         self.setWindowTitle(f"muNEXAFS — PTEE endmember wizard (input: {input_source})")
@@ -336,7 +340,26 @@ class EndmemberWizard(QWizard):
         self.review_page = _ReviewPage(self)
         for page in (self.settings_page, self.area_page, self.primary_page, self.secondary_page, self.review_page):
             self.addPage(page)
+        if previous:
+            self._restore(previous)
         resize_to_screen(self, 1000, 760)
+
+    def _restore(self, previous: dict) -> None:
+        """Start from the settings of an earlier run ("Reset to defaults" still undoes them)."""
+        defaults = self.settings_page.defaults
+        s = replace(defaults, **{k: v for k, v in previous.items() if k in vars(defaults) and v is not None})
+        self.settings_page.show_settings(s)
+        self.settings_page.setSubTitle("The settings of the previous run are shown. " + self.settings_page.subTitle())
+        for page, kind in ((self.primary_page, "primary"), (self.secondary_page, "secondary")):
+            boxes = [(page.min_area, getattr(s, f"{kind}_min_area")), (page.max_area, getattr(s, f"{kind}_max_area") or 0)]
+            if page.tolerance is not None:
+                boxes.append((page.tolerance, s.primary_tolerance_eV))
+            for box, value in boxes:
+                blocked = box.blockSignals(True); box.setValue(value); box.blockSignals(blocked)
+        # A skipped candidate is only the same cluster in the same data.
+        if previous.get("input_source") == self.input_source:
+            for page, rank in ((self.primary_page, s.primary_rank), (self.secondary_page, s.secondary_rank)):
+                page.rank, page._ranking_key = rank, page.ranking_key(self.settings())
 
     def _measured(self, value: float) -> float:
         """Nearest measured energy, so that extraction and mapping use exactly the
