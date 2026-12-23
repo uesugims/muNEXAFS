@@ -48,7 +48,7 @@ from .registration_window import RegistrationWindow
 from .premap_window import PreMapWindow
 from .segmentation_window import SegmentationWindow
 from .fitting_window import FittingWindow
-from ..palettes import MAP_PALETTES, PEAK_ENERGY, fixed_levels, peak_energy_stops
+from ..palettes import MAP_PALETTES, PEAK_ENERGY, default_display, fixed_levels, peak_energy_stops
 from .multivariate_window import MultivariateWindow
 from .report_window import ReportWindow
 
@@ -196,6 +196,9 @@ class MainWindow(QMainWindow):
         file_menu = self.menuBar().addMenu("File")
         file_menu.addAction(open_action)
         file_menu.addAction(self.save_action)
+        self.report_action = QAction("Save report…", self)
+        self.report_action.triggered.connect(self.open_report_window)
+        file_menu.addAction(self.report_action)
         file_menu.addSeparator()
         quit_action = QAction("Quit", self)
         quit_action.triggered.connect(self.close)
@@ -223,11 +226,6 @@ class MainWindow(QMainWindow):
         self.window_menu = self.menuBar().addMenu("Window")
         self.window_menu.aboutToShow.connect(self._rebuild_window_menu)
         self._rebuild_window_menu()
-        output_menu = self.menuBar().addMenu("Output")
-        report_action = QAction("Report output…", self)
-        report_action.triggered.connect(self.open_report_window)
-        self.report_action = report_action
-        output_menu.addAction(report_action)
 
     def _build_central_view(self) -> None:
         central = QWidget(self)
@@ -291,10 +289,12 @@ class MainWindow(QMainWindow):
         self.recent_list.setMinimumWidth(180)
         self.recent_list.setToolTip("Previously opened STXM header files")
 
-        scan_dock = QDockWidget("Recent scans", self)
+        scan_dock = QDockWidget("Scans", self)
         scan_dock.setObjectName("scanFramesDock")
         left_panel = QWidget(self)
         left_layout = QVBoxLayout(left_panel)
+        self.open_button = QPushButton("Open .hdr…")
+        left_layout.addWidget(self.open_button)
         left_layout.addWidget(QLabel("Recent scans"))
         sort_row = QHBoxLayout()
         sort_row.addWidget(QLabel("Sort:"))
@@ -328,8 +328,6 @@ class MainWindow(QMainWindow):
 
         controls = QWidget(self)
         controls_layout = QVBoxLayout(controls)
-        self.open_button = QPushButton("Open .hdr…")
-        controls_layout.addWidget(self.open_button)
         # Frame selection is driven by the energy cursor on the spectrum plot;
         # this box is the numeric read-out and lets the user jump to a frame by
         # typing its number and pressing Enter (there is no frame slider).
@@ -532,7 +530,7 @@ class MainWindow(QMainWindow):
             self.frame_edit.setEnabled(False)
             self.map_palette_combo.setEnabled(True)
             self.reset_map_levels_button.setEnabled(True)
-            display = self._premap_display.setdefault(layer_name, {"palette": "Jet", "levels": None})
+            display = self._premap_display.setdefault(layer_name, default_display(layer_name))
             self._updating_map_display = True
             self.map_palette_combo.setCurrentIndex(MAP_PALETTES.index(display["palette"]) if display["palette"] in MAP_PALETTES else 0)
             self.image_view.setColorMap(_map_colormap(display["palette"]))
@@ -1180,7 +1178,7 @@ class MainWindow(QMainWindow):
         if layer not in self._premap_maps:
             return
         palette = MAP_PALETTES[index]
-        display = self._premap_display.setdefault(layer, {"palette": "Jet", "levels": None})
+        display = self._premap_display.setdefault(layer, default_display(layer))
         previous = display["palette"]; display["palette"] = palette
         self.image_view.setColorMap(_map_colormap(palette))
         _hide_gradient_ticks(self.image_view)
@@ -1197,7 +1195,7 @@ class MainWindow(QMainWindow):
             return
         levels = self.image_view.getLevels()
         if levels is not None:
-            self._premap_display.setdefault(layer, {"palette": "Jet", "levels": None})["levels"] = [
+            self._premap_display.setdefault(layer, default_display(layer))["levels"] = [
                 float(value) for value in levels
             ]
             self._persist_scan_session()
@@ -1208,7 +1206,7 @@ class MainWindow(QMainWindow):
         if image is None:
             return
         finite = image[np.isfinite(image)]
-        levels = fixed_levels(self._premap_display.get(layer, {}).get("palette", "Jet"), layer)
+        levels = fixed_levels(self._premap_display.get(layer, default_display(layer)).get("palette", "Jet"), layer)
         if levels is None:
             if finite.size == 0:
                 return
@@ -1216,7 +1214,7 @@ class MainWindow(QMainWindow):
         self._updating_map_display = True
         self.image_view.setLevels(*levels)
         self._updating_map_display = False
-        self._premap_display.setdefault(layer, {"palette": "Jet", "levels": None})["levels"] = levels
+        self._premap_display.setdefault(layer, default_display(layer))["levels"] = levels
         self._persist_scan_session()
 
     def _remove_od_window(self, viewer: ODWindow) -> None:

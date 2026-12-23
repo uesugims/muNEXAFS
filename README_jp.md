@@ -133,7 +133,7 @@ Segmentation / PTEE(-R²) は選べません）。
 - **スペクトル正規化**: プロット下のコンボボックスで `None` / `Each plot min–max`
   / `Two energy values`（E1・E2 の 2 点で規格化）を選択します。
 - **マップの表示調整**: プリマップ表示時はパレット（Jet / Fire / Grayscale /
-  Peak energy: 論文のピークマップの配色。280–300 eV に固定）と
+  Peak energy: 論文のピークマップの配色。280–300 eV に固定し、ピークマップの初期設定）と
   右側ヒストグラムのレベルを調整できます。
 
 ---
@@ -398,7 +398,7 @@ GUI では、ヒストグラムとオーバーレイで選択領域をプレビ�
    正方形に拡大する。
 8. 「Save map」を押すとメインウィンドウのレイヤーリストに `PTEE RGBY map` が
    追加され、中央画像に表示できます。
-8. マップを PNG で書き出すには、レポートウィンドウの「Raw image folders」で「PTEE-R2」に
+9. マップを PNG で書き出すには、`File ▸ Save report…` の「Raw image folders」で「PTEE-R2」に
    チェックを入れます。「Black background for map images」（既定でオン）にすると画面と同じ
    黒背景、オフにすると透明度付きの PNG になります。
 

@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from muaxis.gui.main_window import MainWindow, _map_colormap
-from muaxis.palettes import MAP_PALETTES, PEAK_ENERGY
+from muaxis.palettes import MAP_PALETTES, PEAK_ENERGY, default_display
 from muaxis.reporting import _image_array
 
 # Rows of the original color table (row = (eV - 280) / 20 * 255).
@@ -49,6 +49,24 @@ class PeakEnergyPaletteTests(unittest.TestCase):
             self.assertEqual(choose(peak, "Fire")["levels"], [284.0, 296.0])
             np.testing.assert_allclose(choose(net, PEAK_ENERGY)["levels"], (2.84, 2.96))   # not an energy map
         self.assertEqual([w.map_palette_combo.itemText(i) for i in range(w.map_palette_combo.count())], list(MAP_PALETTES))
+        w.close()
+
+    def test_peak_map_uses_the_peak_energy_colors_by_default(self):
+        self.assertEqual(default_display("Peak map (OD)"), {"palette": PEAK_ENERGY, "levels": [280.0, 300.0]})
+        self.assertEqual(default_display("Net absorption map (OD)"), {"palette": "Jet", "levels": None})
+        w = MainWindow(); name = "Peak map (OD)"
+        with patch.object(w, "_persist_scan_session"):
+            w._premap_maps = {name: np.linspace(284.0, 296.0, 100).reshape(10, 10)}
+            w.layer_list.addItem(name); w.layer_list.setCurrentRow(w.layer_list.count() - 1)
+            w._reset_map_levels(); self.assertEqual(w._premap_display[name], default_display(name))
+        w.close()
+
+    def test_report_is_in_the_file_menu_and_open_is_above_the_recent_scans(self):
+        w = MainWindow(); menus = {a.text(): a.menu() for a in w.menuBar().actions()}
+        self.assertNotIn("Output", menus); self.assertIn(w.report_action, menus["File"].actions())
+        self.assertEqual(w.report_action.text(), "Save report…")
+        panel = w.recent_list.parentWidget().layout()
+        self.assertEqual(panel.indexOf(w.open_button), 0); self.assertGreater(panel.indexOf(w.recent_list), 0)
         w.close()
 
 

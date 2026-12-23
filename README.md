@@ -137,7 +137,8 @@ Segmentation / PTEE(-R²) cannot be chosen until OD has been computed).
 - **Spectrum normalization**: the combo box below the plot selects `None` /
   `Each plot min–max` / `Two energy values` (normalize at two energies E1, E2).
 - **Map display**: when a pre-map is shown, the palette (Jet / Fire / Grayscale /
-  Peak energy, the colors of the published peak maps fixed to 280–300 eV)
+  Peak energy, the colors of the published peak maps fixed to 280–300 eV and the
+  default for peak maps)
   and the levels in the right-hand histogram can be adjusted.
 
 ---
@@ -431,7 +432,7 @@ for mapping; then continue from step 4 below. The settings also appear in the re
    if "Show over OD image" is on. Each measured pixel is enlarged to a square block so that the
    longer side has at least 1000 pixels.
 8. Press "Save map" to add `PTEE RGBY map` to the main window's layer list.
-8. To export the map as PNG, check "PTEE-R2" under "Raw image folders" in the report
+9. To export the map as PNG, check "PTEE-R2" under "Raw image folders" in the `File ▸ Save report…`
    window. "Black background for map images" (on by default) makes the PNG match the
    screen; turn it off to keep transparency.
 

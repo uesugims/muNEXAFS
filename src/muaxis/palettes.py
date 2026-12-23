@@ -36,3 +36,9 @@ def peak_energy_stops() -> tuple[list[float], list[tuple[int, int, int]]]:
 def fixed_levels(palette: str, layer_name: str) -> list[float] | None:
     """Energy range that the palette requires on a peak map, otherwise None."""
     return list(PEAK_ENERGY_LEVELS) if palette == PEAK_ENERGY and layer_name.startswith("Peak map") else None
+
+
+def default_display(layer_name: str) -> dict:
+    """Palette and levels of a map whose display has not been changed yet."""
+    palette = PEAK_ENERGY if layer_name.startswith("Peak map") else "Jet"
+    return {"palette": palette, "levels": fixed_levels(palette, layer_name)}

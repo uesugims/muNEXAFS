@@ -96,7 +96,7 @@ class ReportWindow(QMainWindow):
         self.worker = None
         self._close_pending = False
         self.exported_paths = []
-        self.setWindowTitle("muNEXAFS — Report output")
+        self.setWindowTitle("muNEXAFS — Save report")
         self.resize(1100, 820)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 

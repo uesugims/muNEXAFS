@@ -8,6 +8,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 import numpy as np
 
+from .palettes import default_display
+
 MISSING = "Not recorded"
 CHANNEL_COLORS = ("#ff4040", "#40d060", "#4080ff", "#ffd020")
 
@@ -260,7 +262,7 @@ def build_report_payload(window):
                      "Sum of post-edge OD minus pre-edge mean; not energy-weighted integration")
         parameters = {**_small(premap), "Denoising": denoising_settings}
         layer(name, source, condition, image, parameters, stack_profiles(f"{name} input", premap_stack),
-              display=getattr(window, "_premap_display", {}).get(name, {"palette": "Jet"}))
+              display=getattr(window, "_premap_display", {}).get(name, default_display(name)))
 
     segmentation = getattr(window, "_segmentation_config", None) or {}
     seg_image_groups: list[dict] = []
@@ -408,7 +410,7 @@ def build_report_payload(window):
     add_set("OD (registered)", "stack", base_od, {"palette": "Grayscale"})
     add_set("OD (-pre edge)", "stack", presub, {"palette": "Grayscale"})
     for nm, img in getattr(window, "_premap_maps", {}).items():
-        disp = getattr(window, "_premap_display", {}).get(nm, {"palette": "Jet"})
+        disp = getattr(window, "_premap_display", {}).get(nm, default_display(nm))
         add_set("Peakmap" if "Peak" in nm else "Net absorption", "map", img, disp)
     add_set("PTEE-R2", "map", getattr(fit, "rgb_y", None) if fit is not None else None)
     if result is not None and getattr(result, "n_clusters", None) is not None:
