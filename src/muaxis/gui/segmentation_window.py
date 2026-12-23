@@ -465,6 +465,16 @@ class SegmentationWindow(QMainWindow):
             self.table.blockSignals(False)
         self.save_button.setEnabled(False)
 
+    def remove_groups(self, labels) -> None:
+        """Forget saved labels that were deleted elsewhere."""
+        if self.saved_label_combo.currentData() in labels:
+            self.saved_label_combo.setCurrentIndex(0)
+        for label in labels:
+            self.saved_groups.pop(label, None)
+            index = self.saved_label_combo.findData(label)
+            if index > 0:
+                self.saved_label_combo.removeItem(index)
+
     def run_segmentation(self) -> None:
         self._select_new_mode()
         self._clear_result_view()

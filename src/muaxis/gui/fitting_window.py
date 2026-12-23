@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox
 from scipy.ndimage import gaussian_filter
 from ..processing.fitting import CHANNEL_PALETTES, DEFAULT_CHANNEL_COLORS, SpectralFitResult, compose_rgby, spectral_r2_map
 from ..report_data import channel_line_color
+from .clear_dialog import ClearDialog, group_origin, made_unregistered
 
 def resize_to_screen(window: QWidget, width: int, height: int) -> None:
     """Resize to the requested size, or less if the screen is smaller."""
@@ -33,6 +34,7 @@ def _blurred(data: np.ndarray, radius: float) -> np.ndarray:
 class FittingWindow(QMainWindow):
     resultReady = Signal(object)
     endmembersReady = Signal(object)  # {label: saved segmentation group}
+    endmembersCleared = Signal(object)  # [label, ...] deleted by the user
     channelColorsChanged = Signal(object)  # tuple of four "#rrggbb"
     colors = ("R", "G", "B", "Y")
     def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD", channel_colors=DEFAULT_CHANNEL_COLORS, minimum_signal: float = 0.0, image_path: Path | None = None) -> None:
@@ -42,22 +44,28 @@ class FittingWindow(QMainWindow):
         self.image_path = Path(image_path) if image_path is not None else Path("PTEE-R2.png")  # suggested PNG file
         root = QVBoxLayout(); self.labels=[]; self.profiles=[]; self.color_buttons=[]
         left = QVBoxLayout(); right = QVBoxLayout()
-        self.wizard=None; self.wizard_button=QPushButton("Endmember wizard…"); self.wizard_button.setToolTip("Extract the endmembers automatically from two target peaks."); self.wizard_button.clicked.connect(self.open_wizard); right.addWidget(self.wizard_button)
+        self.wizard=None; self.wizard_button=QPushButton("Endmember wizard…"); self.wizard_button.setToolTip("Extract the endmembers automatically from two target peaks."); self.wizard_button.clicked.connect(self.open_wizard); wizard_row=QHBoxLayout(); wizard_row.addWidget(self.wizard_button)
+        self._selection=None; self.clear_button=QPushButton("Clear endmembers…"); self.clear_button.setToolTip("Choose saved endmembers to delete from this scan."); self.clear_button.clicked.connect(self.clear_endmembers); wizard_row.addWidget(self.clear_button); right.addLayout(wizard_row)
         self.input_label=QLabel(); self.input_label.setWordWrap(True); self.input_label.setTextFormat(Qt.TextFormat.RichText)
         for color in self.colors:
-            channel=QLabel(color); channel.setFixedWidth(12); label=QComboBox(); label.setMinimumWidth(0); label.addItem("None"); label.addItems(list(self.groups)); profile=QComboBox(); profile.setMinimumWidth(0); self.labels.append(label); self.profiles.append(profile); index=len(self.labels)-1; label.currentTextChanged.connect(lambda _, i=index: self._profiles_changed(i)); profile.currentIndexChanged.connect(self._plot_refs); button=pg.ColorButton(color=channel_colors[index]); button.colorDialog.setOption(QColorDialog.ColorDialogOption.ShowAlphaChannel, False); button.setToolTip(f"Display color of the {color} channel"); button.sigColorChanged.connect(self._colors_changed); self.color_buttons.append(button); channel_row=QHBoxLayout(); channel_row.addWidget(channel); channel_row.addWidget(button, 1); right.addLayout(channel_row); right.addWidget(label); right.addWidget(profile)
+            channel=QLabel(color); channel.setFixedWidth(12); label=QComboBox(); label.setMinimumWidth(0); label.addItem("None"); label.addItems(list(self.groups)); profile=QComboBox(); profile.setMinimumWidth(0); self.labels.append(label); self.profiles.append(profile); index=len(self.labels)-1; label.currentTextChanged.connect(lambda _, i=index: self._profiles_changed(i)); profile.currentIndexChanged.connect(self._plot_refs); button=pg.ColorButton(color=channel_colors[index]); button.colorDialog.setOption(QColorDialog.ColorDialogOption.ShowAlphaChannel, False); button.setToolTip(f"Display color of the {color} channel"); button.sigColorChanged.connect(self._colors_changed); self.color_buttons.append(button); channel_row=QHBoxLayout(); channel_row.addWidget(channel); button.setFixedWidth(40); label.setToolTip("Endmember or segmentation"); profile.setToolTip("Cluster number"); channel_row.addWidget(button); channel_row.addWidget(label, 3); channel_row.addWidget(profile, 1); right.addLayout(channel_row)
         # Channel colours are display only: changing them recolours the finished map
         # without rerunning the fit.
-        right.addWidget(QLabel("Map colors")); self.palette_combo=QComboBox(); self.palette_combo.addItems([*CHANNEL_PALETTES, "Custom"]); self.palette_combo.setToolTip("Color set for the R, G, B and Y channels.\nClick a channel's color button to choose any other color."); right.addWidget(self.palette_combo)
+        # One row per setting: its name on the left, its control on the right.
+        def setting(name, *widgets):
+            row=settings.rowCount(); caption=name if isinstance(name, QWidget) else QLabel(name); settings.addWidget(caption,row,0)
+            for column, widget in enumerate(widgets, 1): settings.addWidget(widget,row,column)
+        settings=QGridLayout(); settings.setContentsMargins(0,0,0,0); settings.setColumnStretch(1,1); right.addLayout(settings)
+        self.palette_combo=QComboBox(); self.palette_combo.addItems([*CHANNEL_PALETTES, "Custom"]); self.palette_combo.setToolTip("Color set for the R, G, B and Y channels.\nClick a channel's color button to choose any other color."); setting("Map colors", self.palette_combo)
         self._sync_palette_combo(); self.palette_combo.currentTextChanged.connect(self._palette_selected)
         # Display only: the map result, its saved copy and the report are unchanged.
-        self.overlay_check=QCheckBox("Show over OD image"); self.overlay_check.setToolTip("Show the map over the mean OD image of all energies (display only).\nPixels with low scores let more of the OD image through."); self.overlay_check.toggled.connect(self._update_overlay); right.addWidget(self.overlay_check)
+        self.overlay_check=QCheckBox("Show over OD image"); self.overlay_check.setToolTip("Show the map over the mean OD image of all energies (display only).\nPixels with low scores let more of the OD image through."); self.overlay_check.toggled.connect(self._update_overlay); settings.addWidget(self.overlay_check,settings.rowCount(),0,1,2)
         self.opacity_slider=QSlider(Qt.Orientation.Horizontal); self.opacity_slider.setRange(0,100); self.opacity_slider.setValue(60); self.opacity_slider.valueChanged.connect(self._update_overlay); self.opacity_label=QLabel()
         self.od_brightness_slider=QSlider(Qt.Orientation.Horizontal); self.od_brightness_slider.setRange(0,100); self.od_brightness_slider.setValue(50); self.od_brightness_slider.setToolTip("Brightness of the OD image behind the map (0% = black)."); self.od_brightness_slider.valueChanged.connect(self._update_overlay); self.od_brightness_label=QLabel()
         overlay_grid=QGridLayout(); overlay_grid.setContentsMargins(0,0,0,0); overlay_grid.setColumnStretch(1,1)
         for row, (text, slider, value) in enumerate((("Map opacity", self.opacity_slider, self.opacity_label), ("OD brightness", self.od_brightness_slider, self.od_brightness_label))):
             value.setFixedWidth(value.fontMetrics().horizontalAdvance("100%")+2); overlay_grid.addWidget(QLabel(text),row,0); overlay_grid.addWidget(slider,row,1); overlay_grid.addWidget(value,row,2)
-        self.opacity_widget=QWidget(); self.opacity_widget.setLayout(overlay_grid); right.addWidget(self.opacity_widget)
+        self.opacity_widget=QWidget(); self.opacity_widget.setLayout(overlay_grid); settings.addWidget(self.opacity_widget,settings.rowCount(),0,1,2)
         # Normalization modes.  Options 2-4 first remove the pre-edge baseline
         # (from both pixels and references) so the map reflects chemistry, not
         # thickness; they then differ in how amplitude is handled:
@@ -68,22 +76,22 @@ class FittingWindow(QMainWindow):
         #                            chosen energy band = 1 (default 291-292 eV: above
         #                            the organic π* and below the σ* resonances, so it
         #                            tracks total carbon; averaging suppresses noise)
-        right.addWidget(QLabel("Profile normalization")); self.norm=QComboBox(); self.norm.addItems(["Min–max", "Subtract pre-edge", "Subtract pre-edge + Absolute max", "Subtract pre-edge + mean over band"]); self.norm.currentIndexChanged.connect(self._norm_changed); right.addWidget(self.norm)
+        self.norm=QComboBox(); self.norm.addItems(["Min–max", "Subtract pre-edge", "Subtract pre-edge + Absolute max", "Subtract pre-edge + mean over band"]); self.norm.currentIndexChanged.connect(self._norm_changed); setting("Normalization", self.norm)
         # Energy band over which mode 4 normalizes every spectrum to a mean of 1,
         # so pixel and reference agree there.  Shown only for mode 4.
-        self.norm_energy_label=QLabel("Normalize over"); right.addWidget(self.norm_energy_label)
+        self.norm_energy_label=QLabel("Normalize over")
         band_row=QHBoxLayout(); self.norm_lo=QComboBox(); self.norm_hi=QComboBox()
         for combo, target in ((self.norm_lo, 291.0), (self.norm_hi, 292.0)):
             combo.setMinimumWidth(0); combo.addItems([f"{e:.4g} eV" for e in self.energies_eV])
             combo.setCurrentIndex(int(np.argmin(np.abs(np.asarray(self.energies_eV, float) - target))))
             combo.currentIndexChanged.connect(self._plot_refs)
         self.norm_to_label=QLabel("to"); band_row.addWidget(self.norm_lo); band_row.addWidget(self.norm_to_label); band_row.addWidget(self.norm_hi)
-        self.norm_band_widget=QWidget(); self.norm_band_widget.setLayout(band_row); right.addWidget(self.norm_band_widget)
+        self.norm_band_widget=QWidget(); self.norm_band_widget.setLayout(band_row); setting(self.norm_energy_label, self.norm_band_widget)
         self.norm_energy_label.setVisible(False); self.norm_band_widget.setVisible(False)
-        right.addWidget(QLabel("Classifier")); self.classifier=QComboBox(); self.classifier.addItems(["R² (fixed reference)", "SAM (spectral angle)", "LCF (non-negative fit)"]); self.classifier.setToolTip("Per-pixel matching rule against the reference spectra.\nR² (default) compares shape and normalized intensity; SAM compares shape only.\nLCF gives fractional abundances for mixed-phase analysis, so lower the score floor when using it."); right.addWidget(self.classifier)
-        right.addWidget(QLabel("Score floor")); self.floor=QDoubleSpinBox(); self.floor.setRange(-1,1); self.floor.setSingleStep(.01); self.floor.setValue(.9); right.addWidget(self.floor)
-        self.single_phase_check=QCheckBox("Single-phase assignment"); self.single_phase_check.setChecked(False); self.single_phase_check.setToolTip("Assign each pixel to the single highest-R² phase (winner-take-all) instead of a blended mixture."); right.addWidget(self.single_phase_check)
-        self.blur_check=QCheckBox("Gaussian blur"); self.blur_check.setChecked(True); right.addWidget(self.blur_check); blur_row=QHBoxLayout(); blur_row.addWidget(QLabel("Radius")); self.blur_radius=QLineEdit("0.7"); self.blur_radius.setMaximumWidth(70); blur_row.addWidget(self.blur_radius); right.addLayout(blur_row)
+        self.classifier=QComboBox(); self.classifier.addItems(["R² (fixed reference)", "SAM (spectral angle)", "LCF (non-negative fit)"]); self.classifier.setToolTip("Per-pixel matching rule against the reference spectra.\nR² (default) compares shape and normalized intensity; SAM compares shape only.\nLCF gives fractional abundances for mixed-phase analysis, so lower the score floor when using it."); setting("Classifier", self.classifier)
+        self.floor=QDoubleSpinBox(); self.floor.setRange(-1,1); self.floor.setSingleStep(.01); self.floor.setValue(.9); setting("Score floor", self.floor)
+        self.single_phase_check=QCheckBox("Single-phase assignment"); self.single_phase_check.setChecked(False); self.single_phase_check.setToolTip("Assign each pixel to the single highest-R² phase (winner-take-all) instead of a blended mixture."); settings.addWidget(self.single_phase_check,settings.rowCount(),0,1,2)
+        self.blur_check=QCheckBox("Gaussian blur"); self.blur_check.setChecked(True); blur_row=QHBoxLayout(); blur_row.setContentsMargins(0,0,0,0); blur_row.addWidget(self.blur_check); blur_row.addWidget(QLabel("Radius")); self.blur_radius=QLineEdit("0.7"); self.blur_radius.setMaximumWidth(70); blur_row.addWidget(self.blur_radius); blur_row.addStretch(); settings.addLayout(blur_row,settings.rowCount(),0,1,2)
         self.run=QPushButton("Run"); self.run.clicked.connect(self.run_fit); self.save=QPushButton("Save map"); self.save.setEnabled(False); self.save.clicked.connect(self.save_map); right.addStretch(1)
         self.save_png=QPushButton("Save PNG as shown…"); self.save_png.setEnabled(False); self.save_png.setToolTip("Save the whole map as a PNG image, with the OD image behind it if it is shown.\nZooming in the view does not crop the image."); self.save_png.clicked.connect(self.save_shown_png)
         self.plot=pg.PlotWidget(title="Reference profiles (RGBY)"); self.plot.setMinimumSize(0,0); self.plot.setLabel("bottom","Energy",units="eV"); self.plot.setLabel("left","OD")
@@ -93,14 +101,14 @@ class FittingWindow(QMainWindow):
         # The controls scroll, so their height does not limit how small the window
         # can be; Run and Save stay visible below them.
         for combo in (*self.labels, *self.profiles, self.palette_combo, self.norm, self.norm_lo, self.norm_hi, self.classifier):
-            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon); combo.setMinimumContentsLength(6)
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon); combo.setMinimumContentsLength(2 if combo in self.profiles else 6)
         controls=QWidget(); controls.setLayout(right); self.controls_scroll=QScrollArea(); self.controls_scroll.setWidgetResizable(True); self.controls_scroll.setFrameShape(QScrollArea.Shape.NoFrame); self.controls_scroll.setWidget(controls)
         # Always wide enough for the controls (band row included), so only vertical scrolling is needed.
         right.setContentsMargins(0,0,6,0); band_row.setContentsMargins(0,0,0,0); self.controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.controls_scroll.setMinimumWidth(max(controls.minimumSizeHint().width(), self.norm_band_widget.minimumSizeHint().width()+6)+self.controls_scroll.verticalScrollBar().sizeHint().width())
+        self.controls_scroll.setMinimumWidth(max(controls.minimumSizeHint().width(), self.norm_energy_label.sizeHint().width()+settings.horizontalSpacing()+self.norm_band_widget.minimumSizeHint().width()+6)+self.controls_scroll.verticalScrollBar().sizeHint().width())
         side=QWidget(); side_layout=QVBoxLayout(side); side_layout.setContentsMargins(0,0,0,0); side_layout.addWidget(self.controls_scroll,1); side_layout.addWidget(self.run); side_layout.addWidget(self.save); side_layout.addWidget(self.save_png)
         views=QWidget(); left.setContentsMargins(0,0,0,0); views.setLayout(left)
-        self.body_splitter=QSplitter(Qt.Orientation.Horizontal); self.body_splitter.addWidget(views); self.body_splitter.addWidget(side); self.body_splitter.setStretchFactor(0,1); self.body_splitter.setStretchFactor(1,0); self.body_splitter.setSizes([820,260]); self.body_splitter.setCollapsible(1,False); root.addWidget(self.body_splitter)
+        self.body_splitter=QSplitter(Qt.Orientation.Horizontal); self.body_splitter.addWidget(views); self.body_splitter.addWidget(side); self.body_splitter.setStretchFactor(0,1); self.body_splitter.setStretchFactor(1,0); self.body_splitter.setSizes([740,360]); self.body_splitter.setCollapsible(1,False); root.addWidget(self.body_splitter)
         central=QWidget(); central.setMinimumSize(0,0); central.setLayout(root); self.setCentralWidget(central); resize_to_screen(self, 1100, 760)
         self._update_overlay()
         for i in range(4): self._profiles_changed(i)
@@ -118,7 +126,30 @@ class FittingWindow(QMainWindow):
             settings = (group.get("analysis_parameters") or {}).get("wizard_settings")
             if settings:
                 return settings.get("sample_area"), float(settings.get("minimum_signal") or 0.0)
-        return None, self.minimum_signal
+        return self._selection or (None, self.minimum_signal)
+    def endmember_items(self):
+        """Entries of the clear dialog; outdated = made before the registration."""
+        registered = "registered" in self.input_source.lower()
+        return [(label, f"{label}   ({group_origin(group)})", registered and made_unregistered(group)) for label, group in self.groups.items()]
+    def clear_endmembers(self):
+        items = self.endmember_items()
+        if not items:
+            self.status.setText("There are no saved endmembers"); return
+        dialog = ClearDialog("Clear endmembers", "Choose the endmembers to delete from this scan. They also disappear from Segmentation "
+                             "and the report. Finished maps and the measured data are kept. This cannot be undone.",
+                             [("Endmembers and segmentations", items)], self)
+        if dialog.exec():
+            labels = dialog.selected(); self.remove_groups(labels); self.endmembersCleared.emit(labels)
+            self.status.setText(f"Deleted {len(labels)} endmember{'' if len(labels) == 1 else 's'}")
+    def remove_groups(self, labels):
+        """Forget saved endmembers; channels that used them become None."""
+        self._selection = self._last_selection()       # still offered by the next wizard run
+        self.groups = {k: v for k, v in self.groups.items() if k not in set(labels)}
+        for combo in self.labels:
+            if combo.currentText() in labels: combo.setCurrentText("None")
+            for label in labels:
+                index = combo.findText(label)
+                if index > 0: combo.removeItem(index)
     def _add_endmembers(self, entries, settings):
         """Register wizard endmembers, assign them to channels and use the same
         normalization for mapping as for the extraction."""

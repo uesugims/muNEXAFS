@@ -17,8 +17,9 @@ import pyqtgraph as pg
 # screen X = column and screen Y = row throughout the app.
 pg.setConfigOption("imageAxisOrder", "row-major")
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QDockWidget,
     QDoubleSpinBox,
@@ -47,6 +48,7 @@ from .od_window import ODWindow
 from .registration_window import RegistrationWindow
 from .premap_window import PreMapWindow
 from .segmentation_window import SegmentationWindow
+from .clear_dialog import ClearDialog, group_origin, made_unregistered
 from .fitting_window import FittingWindow
 from ..palettes import MAP_PALETTES, PEAK_ENERGY, default_display, fixed_levels, peak_energy_stops
 from .multivariate_window import MultivariateWindow
@@ -92,6 +94,10 @@ class ImageWindow(QMainWindow):
             f"Frame {frame + 1}/{len(self.scan.frame_paths)} — "
             f"{self.scan.energies_eV[frame]:.6g} eV"
         )
+
+
+# Sections of the saved session that hold analysis results.
+SESSION_ANALYSIS_KEYS = ("od", "registration", "premap", "premap_display", "segmentation", "fitting")
 
 
 class MainWindow(QMainWindow):
@@ -204,6 +210,24 @@ class MainWindow(QMainWindow):
         quit_action = QAction("Quit", self)
         quit_action.triggered.connect(self.close)
         file_menu.addAction(quit_action)
+
+        edit_menu = self.menuBar().addMenu("Edit")
+        self.edit_actions = {}
+        for name, key in (("Undo", QKeySequence.StandardKey.Undo), ("Redo", QKeySequence.StandardKey.Redo), (None, None),
+                          ("Cut", QKeySequence.StandardKey.Cut), ("Copy", QKeySequence.StandardKey.Copy),
+                          ("Paste", QKeySequence.StandardKey.Paste), ("Clear", None),
+                          ("Select all", QKeySequence.StandardKey.SelectAll)):
+            if name is None:
+                edit_menu.addSeparator(); continue
+            action = QAction(name, self)
+            if key is not None:
+                action.setShortcut(QKeySequence(key))
+            action.triggered.connect(lambda _=False, n=name: self._edit_text(n))
+            edit_menu.addAction(action); self.edit_actions[name] = action
+        edit_menu.addSeparator()
+        self.clear_data_action = QAction("Clear data…", self)
+        self.clear_data_action.triggered.connect(self.open_clear_dialog)
+        edit_menu.addAction(self.clear_data_action)
 
         roi_menu = self.menuBar().addMenu("ROI")
         roi_menu.addAction(self.select_roi_action)
@@ -1092,9 +1116,119 @@ class MainWindow(QMainWindow):
         viewer = FittingWindow(self.scan.energies_eV, stack, groups, pre_edge_range=self._pre_edge_range(), input_source=input_source, channel_colors=self._load_channel_colors(), minimum_signal=self._minimum_signal(), image_path=self.scan.header.path.with_name(self.scan.header.path.stem + "_PTEE-R2.png"))  # type: ignore[attr-defined]
         viewer.channelColorsChanged.connect(self._save_channel_colors)
         viewer.endmembersReady.connect(self._add_endmember_groups)
+        viewer.endmembersCleared.connect(self._remove_endmember_groups)
         self._fitting_windows.append(viewer); viewer.resultReady.connect(self._set_fitting_result); viewer.destroyed.connect(lambda: self._child_window_closed("fitting", viewer)); viewer.show(); self._rebuild_window_menu()
         if not groups:
             viewer.open_wizard()
+
+    @staticmethod
+    def _edit_text(command: str) -> None:
+        """Apply an Edit menu command to the text field that has the focus."""
+        widget = QApplication.focusWidget()
+        if isinstance(widget, (QAbstractSpinBox, QComboBox)):
+            widget = widget.findChild(QLineEdit)
+        if not isinstance(widget, (QLineEdit, QTextEdit)):
+            return
+        if command == "Clear":
+            if widget.isReadOnly():
+                return
+            if isinstance(widget, QLineEdit):   # the selection, or everything; can be undone
+                if not widget.hasSelectedText():
+                    widget.selectAll()
+                widget.del_()
+            else:
+                if not widget.textCursor().hasSelection():
+                    widget.selectAll()
+                widget.textCursor().removeSelectedText()
+            return
+        getattr(widget, {"Undo": "undo", "Redo": "redo", "Cut": "cut", "Copy": "copy", "Paste": "paste",
+                         "Select all": "selectAll"}[command])()
+
+    def open_clear_dialog(self) -> None:
+        """Let the user choose saved analysis data and recent-scan entries to delete."""
+        sections = []
+        if self.scan is not None:
+            registered = self._registered_stack is not None
+            groups = (self._segmentation_config or {}).get("saved_groups") or {}
+            sections.append(("Endmembers and segmentations of this scan", [
+                (("group", k), f"{k}   ({group_origin(g)})", registered and made_unregistered(g)) for k, g in groups.items()]))
+            results = []
+            for key, name, result in (("fitting", "PTEE RGBY map", self._fitting_result),
+                                      ("multivariate", "PCA / clustering result", self._multivariate_result)):
+                if result is not None:
+                    record = {"analysis_parameters": getattr(result, "analysis_parameters", None)}
+                    results.append(((key, None), f"{name}   ({group_origin(record)})", registered and made_unregistered(record)))
+            sections.append(("Maps of this scan", results))
+            sections.append(("Start over", [(("all", None), "All analysis of this scan (OD, registration, maps, endmembers, ROIs)", False)]))
+        recent = [self.recent_list.item(i) for i in range(self.recent_list.count())]
+        sections.append(("Recent scans (removes only the entry in the list)", [
+            (("recent", item.data(Qt.ItemDataRole.UserRole)), item.text().replace("\n", "   "), False) for item in recent]))
+        if not any(entries for _, entries in sections):
+            self.statusBar().showMessage("There is no saved data to clear"); return
+        name = f" of {self.scan.header.path.name}" if self.scan is not None else ""
+        dialog = ClearDialog("Clear data", f"Choose the saved analysis data{name} to delete. The measured files (.hdr, .xim) are never "
+                             "changed. This cannot be undone.", sections, self)
+        if dialog.exec():
+            self.clear_data(dialog.selected())
+
+    def clear_data(self, keys: list) -> None:
+        """Delete the chosen ``(kind, name)`` entries and save the scan without them."""
+        kinds = {kind for kind, _ in keys}
+        if "all" in kinds:
+            self._clear_all_analysis()
+        else:
+            labels = [name for kind, name in keys if kind == "group"]
+            if labels:
+                self._remove_endmember_groups(labels)
+            dropped = [kind for kind in ("fitting", "multivariate") if kind in kinds]
+            if "fitting" in dropped:
+                self._fitting_result = self._fitting_config = None; self._remove_layers("PTEE RGBY map")
+            if "multivariate" in dropped:
+                self._multivariate_result = None; self._remove_layers("PCA cluster map", "SVD/PCA RGB map")
+            if dropped:
+                self._persist_scan_session(dropped=dropped)
+        paths = {name for kind, name in keys if kind == "recent"}
+        if paths:
+            for index in range(self.recent_list.count() - 1, -1, -1):
+                if self.recent_list.item(index).data(Qt.ItemDataRole.UserRole) in paths:
+                    self.recent_list.takeItem(index)
+            self._save_recent_scans()
+        self.statusBar().showMessage(f"Deleted {len(keys)} item{'' if len(keys) == 1 else 's'}")
+
+    def _remove_layers(self, *names: str) -> None:
+        for name in names:
+            for item in self.layer_list.findItems(name, Qt.MatchFlag.MatchExactly):
+                self.layer_list.takeItem(self.layer_list.row(item))
+
+    def _remove_endmember_groups(self, labels: object) -> None:
+        """Delete saved endmembers here, in the open windows and in the saved session."""
+        labels = list(labels)  # type: ignore[call-overload]
+        config = dict(self._segmentation_config or {})
+        config["saved_groups"] = {k: v for k, v in (config.get("saved_groups") or {}).items() if k not in labels}
+        self._segmentation_config = config
+        if getattr(self._segmentation_result, "saved_label", None) in labels:
+            self._segmentation_result = None
+        for viewer in (*self._fitting_windows, *self._segmentation_windows):
+            viewer.remove_groups(labels)
+        self._persist_scan_session()
+
+    def _clear_all_analysis(self) -> None:
+        """Return the scan to its state right after it was opened for the first time."""
+        for viewer in list(self._registration_windows):
+            viewer.result = None                # closing it must not apply the registration again
+        for windows in (self._registration_windows, self._od_windows):
+            for viewer in list(windows):
+                viewer.close()
+            windows.clear()
+        self._close_analysis_windows()
+        self._restoring_session = True
+        try:
+            self._reset_analysis_state()
+        finally:
+            self._restoring_session = False
+        self.segmentation_action.setEnabled(False); self.fitting_action.setEnabled(False)
+        self._rebuild_window_menu(); self._show_frame(self._current_frame)
+        self._persist_scan_session(dropped=SESSION_ANALYSIS_KEYS)
 
     def _add_endmember_groups(self, groups: object) -> None:
         """Keep wizard endmembers alongside the saved segmentations, so that they
@@ -1417,7 +1551,7 @@ class MainWindow(QMainWindow):
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
 
-    def _persist_scan_session(self) -> None:
+    def _persist_scan_session(self, *, dropped=()) -> None:
         if self.scan is None or self._restoring_session:
             return
         payload = json.dumps(self._session_state(), ensure_ascii=False, indent=2)
@@ -1430,8 +1564,8 @@ class MainWindow(QMainWindow):
             previous = json.loads(sidecar.read_text(encoding="utf-8"))
             if isinstance(previous, dict):
                 current = json.loads(payload)
-                for key in ("od", "registration", "premap", "premap_display", "segmentation", "fitting"):
-                    if key not in current and key in previous:
+                for key in SESSION_ANALYSIS_KEYS:
+                    if key not in current and key in previous and key not in dropped:
                         current[key] = previous[key]
                 payload = json.dumps(current, ensure_ascii=False, indent=2)
         except (OSError, ValueError, TypeError):

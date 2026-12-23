@@ -140,6 +140,13 @@ Segmentation / PTEE(-R²) cannot be chosen until OD has been computed).
   Peak energy, the colors of the published peak maps fixed to 280–300 eV and the
   default for peak maps)
   and the levels in the right-hand histogram can be adjusted.
+- **Edit menu**: Undo, Redo, Cut, Copy, Paste, Clear and Select all act on the text field that
+  has the focus.
+- **Clearing saved data**: `Edit ▸ Clear data…` lists the saved endmembers and segmentations, the
+  PTEE and PCA maps, the whole analysis of the scan and the entries of the recent-scan list, and
+  deletes the checked ones. "Clear endmembers…" in the PTEE window does the same for endmembers.
+  Data made before the registration can be selected with one button. Deleted data cannot be
+  restored; the measured files are never changed.
 
 ---
 
