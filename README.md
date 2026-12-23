@@ -391,7 +391,10 @@ If no endmember is saved yet, opening PTEE starts a wizard (also available from 
 
 In steps 2 and 3 the endmember is the mean OD of the cluster with the highest normalized OD
 at the target peak (or, optionally, of all clusters). Small clusters are noisier and can win
-by chance, so raise the minimum cluster size if the spectrum is noisy. Finish saves the
+by chance, so raise the minimum cluster size if the spectrum is noisy. If the empty area
+outside the sample is selected, set the maximum cluster size below its size (the page lists
+the largest clusters); excluded clusters are shown in gray and are not used for the matrix
+either. Finish saves the
 endmembers with all settings, assigns them to Y, R and B, and selects the same normalization
 for mapping; then continue from step 4 below. The settings also appear in the report.
 

@@ -3,11 +3,19 @@ from __future__ import annotations
 from dataclasses import replace
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter, QVBoxLayout, QWidget
 from scipy.ndimage import gaussian_filter
 from ..processing.fitting import CHANNEL_PALETTES, DEFAULT_CHANNEL_COLORS, SpectralFitResult, compose_rgby, spectral_r2_map
 from ..report_data import channel_line_color
+
+def resize_to_screen(window: QWidget, width: int, height: int) -> None:
+    """Resize to the requested size, or less if the screen is smaller."""
+    screen = window.screen()
+    if screen is not None:
+        area = screen.availableGeometry()
+        width, height = min(width, area.width() - 40), min(height, area.height() - 60)  # room for the title bar
+    window.resize(width, height)
 
 class FittingWindow(QMainWindow):
     resultReady = Signal(object)
@@ -16,10 +24,10 @@ class FittingWindow(QMainWindow):
     colors = ("R", "G", "B", "Y")
     def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD", channel_colors=DEFAULT_CHANNEL_COLORS) -> None:
         super().__init__(); self.setMinimumSize(0, 0); self.setMinimumWidth(0); self.energies_eV, self.od_stack, self.groups = energies_eV, od_stack, profile_groups; self.pre_edge_range = pre_edge_range; self.result = None
-        self.setWindowTitle("muNEXAFS — Peak-Targeted Endmember Extraction (PTEE, + R2 RGBY)"); self.resize(1100, 760)
+        self.setWindowTitle("muNEXAFS — Peak-Targeted Endmember Extraction (PTEE, + R2 RGBY)")
         self.input_source = input_source
         root = QVBoxLayout(); self.labels=[]; self.profiles=[]; self.color_buttons=[]
-        body = QHBoxLayout(); left = QVBoxLayout(); right = QVBoxLayout()
+        left = QVBoxLayout(); right = QVBoxLayout()
         self.wizard=None; self.wizard_button=QPushButton("Endmember wizard…"); self.wizard_button.setToolTip("Extract the endmembers automatically from two target peaks."); self.wizard_button.clicked.connect(self.open_wizard); right.addWidget(self.wizard_button)
         for color in self.colors:
             channel=QLabel(color); channel.setFixedWidth(12); label=QComboBox(); label.setMinimumWidth(0); label.addItem("None"); label.addItems(list(self.groups)); profile=QComboBox(); profile.setMinimumWidth(0); self.labels.append(label); self.profiles.append(profile); index=len(self.labels)-1; label.currentTextChanged.connect(lambda _, i=index: self._profiles_changed(i)); profile.currentIndexChanged.connect(self._plot_refs); button=pg.ColorButton(color=channel_colors[index]); button.colorDialog.setOption(QColorDialog.ColorDialogOption.ShowAlphaChannel, False); button.setToolTip(f"Display color of the {color} channel"); button.sigColorChanged.connect(self._colors_changed); self.color_buttons.append(button); channel_row=QHBoxLayout(); channel_row.addWidget(channel); channel_row.addWidget(button, 1); right.addLayout(channel_row); right.addWidget(label); right.addWidget(profile)
@@ -53,10 +61,22 @@ class FittingWindow(QMainWindow):
         right.addWidget(QLabel("Score floor")); self.floor=QDoubleSpinBox(); self.floor.setRange(-1,1); self.floor.setSingleStep(.01); self.floor.setValue(.9); right.addWidget(self.floor)
         self.single_phase_check=QCheckBox("Single-phase assignment"); self.single_phase_check.setChecked(False); self.single_phase_check.setToolTip("Assign each pixel to the single highest-R² phase (winner-take-all) instead of a blended mixture."); right.addWidget(self.single_phase_check)
         self.blur_check=QCheckBox("Gaussian blur"); self.blur_check.setChecked(True); right.addWidget(self.blur_check); blur_row=QHBoxLayout(); blur_row.addWidget(QLabel("Radius")); self.blur_radius=QLineEdit("0.7"); self.blur_radius.setMaximumWidth(70); blur_row.addWidget(self.blur_radius); right.addLayout(blur_row)
-        self.run=QPushButton("Run"); self.run.clicked.connect(self.run_fit); right.addWidget(self.run); self.save=QPushButton("Save map"); self.save.setEnabled(False); self.save.clicked.connect(self.save_map); right.addWidget(self.save); right.addStretch(1)
-        self.plot=pg.PlotWidget(title="Reference profiles (RGBY)"); self.plot.setMinimumSize(0,0); self.plot.setLabel("bottom","Energy",units="eV"); self.plot.setLabel("left","OD"); left.addWidget(self.plot,2)
-        self.map=pg.ImageView(view=pg.PlotItem()); self.map.setMinimumSize(0,0); self.map.ui.roiBtn.hide(); self.map.ui.menuBtn.hide(); left.addWidget(self.map,3); self.status=QLabel("Select references and Run"); left.addWidget(self.status); body.addLayout(left,4); body.addLayout(right,1); root.addLayout(body)
-        central=QWidget(); central.setMinimumSize(0,0); central.setLayout(root); self.setCentralWidget(central)
+        self.run=QPushButton("Run"); self.run.clicked.connect(self.run_fit); self.save=QPushButton("Save map"); self.save.setEnabled(False); self.save.clicked.connect(self.save_map); right.addStretch(1)
+        self.plot=pg.PlotWidget(title="Reference profiles (RGBY)"); self.plot.setMinimumSize(0,0); self.plot.setLabel("bottom","Energy",units="eV"); self.plot.setLabel("left","OD")
+        self.map=pg.ImageView(view=pg.PlotItem()); self.map.setMinimumSize(0,0); self.map.ui.roiBtn.hide(); self.map.ui.menuBtn.hide()
+        self.view_splitter=QSplitter(Qt.Orientation.Vertical); self.view_splitter.addWidget(self.plot); self.view_splitter.addWidget(self.map); self.view_splitter.setSizes([280,420]); self.view_splitter.setStretchFactor(0,2); self.view_splitter.setStretchFactor(1,3); left.addWidget(self.view_splitter,1); self.status=QLabel("Select references and Run"); left.addWidget(self.status)
+        # The controls scroll, so their height does not limit how small the window
+        # can be; Run and Save stay visible below them.
+        for combo in (*self.labels, *self.profiles, self.palette_combo, self.norm, self.norm_lo, self.norm_hi, self.classifier):
+            combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon); combo.setMinimumContentsLength(6)
+        controls=QWidget(); controls.setLayout(right); self.controls_scroll=QScrollArea(); self.controls_scroll.setWidgetResizable(True); self.controls_scroll.setFrameShape(QScrollArea.Shape.NoFrame); self.controls_scroll.setWidget(controls)
+        # Always wide enough for the controls (band row included), so only vertical scrolling is needed.
+        right.setContentsMargins(0,0,6,0); band_row.setContentsMargins(0,0,0,0); self.controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.controls_scroll.setMinimumWidth(max(controls.minimumSizeHint().width(), self.norm_band_widget.minimumSizeHint().width()+6)+self.controls_scroll.verticalScrollBar().sizeHint().width())
+        side=QWidget(); side_layout=QVBoxLayout(side); side_layout.setContentsMargins(0,0,0,0); side_layout.addWidget(self.controls_scroll,1); side_layout.addWidget(self.run); side_layout.addWidget(self.save)
+        views=QWidget(); left.setContentsMargins(0,0,0,0); views.setLayout(left)
+        self.body_splitter=QSplitter(Qt.Orientation.Horizontal); self.body_splitter.addWidget(views); self.body_splitter.addWidget(side); self.body_splitter.setStretchFactor(0,1); self.body_splitter.setStretchFactor(1,0); self.body_splitter.setSizes([820,260]); self.body_splitter.setCollapsible(1,False); root.addWidget(self.body_splitter)
+        central=QWidget(); central.setMinimumSize(0,0); central.setLayout(root); self.setCentralWidget(central); resize_to_screen(self, 1100, 760)
         for i in range(4): self._profiles_changed(i)
     def open_wizard(self):
         from .endmember_wizard import EndmemberWizard

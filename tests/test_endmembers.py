@@ -60,6 +60,29 @@ class ExtractionTests(unittest.TestCase):
         np.testing.assert_allclose(normalize_spectrum(matrix.spectrum, self.e, SETTINGS),
                                    normalize_spectrum(self.base, self.e, SETTINGS), atol=0.02)
 
+    def test_maximum_area_excludes_the_empty_area_outside_the_sample(self):
+        # Outside the sample OD is ~0, so its normalized spectrum is only noise.
+        od = self.od.copy()
+        od[:, :, 32:] = np.random.default_rng(3).normal(0, 0.002, (len(self.e), 40, 8))
+        frame = int(np.argmin(np.abs(self.e - 285.0)))
+        od[frame, :, 32:] += 3.0                                         # artifact at the target peak
+        outside = np.zeros((40, 40), bool); outside[:, 32:] = True
+        wrong = extract_secondary(od, self.e, SETTINGS)
+        np.testing.assert_array_equal(wrong.region, outside)
+        limited = replace(SETTINGS, secondary_max_area=100)
+        member = extract_secondary(od, self.e, limited)
+        expected = np.zeros((40, 40), bool); expected[10:16, 25:31] = True
+        np.testing.assert_array_equal(member.region, expected)
+        np.testing.assert_array_equal(member.excluded, outside)
+        self.assertEqual(member.parameters["maximum_area_pixels"], 100)
+        self.assertEqual(member.parameters["excluded_cluster_areas"], [320])
+        matrix = extract_matrix(od, self.e, limited, [member])
+        self.assertFalse((matrix.region & outside).any())
+        # The limit is inclusive, and a limit below every cluster is reported.
+        self.assertEqual(extract_secondary(od, self.e, replace(SETTINGS, secondary_max_area=36)).candidate_areas, (36,))
+        with self.assertRaisesRegex(ValueError, "Raise the maximum"):
+            extract_secondary(od, self.e, replace(SETTINGS, secondary_max_area=35))
+
     def test_histogram_threshold_is_midway_to_the_first_empty_value(self):
         image = np.concatenate([np.zeros(50), np.full(5, 1.0), [256.0]])
         threshold, mode, zero = histogram_threshold(image)
@@ -132,6 +155,22 @@ class WizardTests(unittest.TestCase):
         wizard.settings_page.primary.setValue(283.0); wizard.next()
         self.assertFalse(wizard.primary_page.isComplete())
         self.assertIn("no cluster", wizard.primary_page.status.text())
+
+    def test_window_can_be_made_small(self):
+        self.win.norm.setCurrentText(NORMALIZATIONS[3]); self.win.show(); self.app.processEvents()
+        self.win.resize(700, 450); self.app.processEvents()
+        self.assertEqual((self.win.width(), self.win.height()), (700, 450))
+        for button in (self.win.run, self.win.save):                    # not hidden by scrolling
+            self.assertTrue(self.win.rect().contains(button.mapTo(self.win, button.rect().bottomRight())))
+
+    def test_maximum_size_control(self):
+        self.win.open_wizard(); wizard = self.win.wizard; wizard.restart(); wizard.next()
+        page = wizard.primary_page
+        self.assertIsNone(wizard.settings().primary_max_area)
+        page.max_area.setValue(35)
+        self.assertFalse(page.isComplete()); self.assertIn("Raise the maximum", page.status.text())
+        page.max_area.setValue(36)
+        self.assertTrue(page.isComplete()); self.assertEqual(wizard.settings().primary_max_area, 36)
 
     def test_main_window_opens_the_wizard_only_without_endmembers_and_keeps_them(self):
         from types import SimpleNamespace

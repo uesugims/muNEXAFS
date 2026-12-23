@@ -9,7 +9,9 @@ so the same OD stack and settings always give the same endmembers:
    thresholded from its histogram and grouped in the same way.
 3. In both cases the cluster with the highest normalized OD at the target peak
    supplies the endmember (its mean OD spectrum).
-4. Matrix: mean OD of the pixels in none of those clusters whose maximum OD lies
+   Clusters above an optional maximum size are not candidates; this removes the
+   empty area outside the sample, which tends to form one very large cluster.
+4. Matrix: mean OD of the pixels in no cluster (excluded ones included) whose maximum OD lies
    at or above ``matrix_min_eV`` (the sigma* region).
 """
 from __future__ import annotations
@@ -39,6 +41,8 @@ class ExtractionSettings:
     band: tuple[float, float] = (291.0, 292.0)
     cluster_rule: str = CLUSTER_RULES[0]
     matrix_min_eV: float = 291.5
+    primary_max_area: int | None = None    # None = no upper limit
+    secondary_max_area: int | None = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +58,9 @@ class Endmember:
     cluster_id: int                      # 1 when the whole region is one group
     parameters: dict
     candidates: NDArray[np.float64] | None = None  # (cluster, energy) mean OD of every cluster
+    excluded: NDArray[np.bool_] | None = None      # pixels of the clusters above the maximum size
+    candidate_areas: tuple[int, ...] = ()
+    excluded_areas: tuple[int, ...] = ()
 
 
 def normalize_spectrum(row, energies, settings: ExtractionSettings) -> NDArray[np.float64]:
@@ -111,30 +118,41 @@ def _check(energies, s: ExtractionSettings) -> None:
             raise ValueError(f"The {name} ({a:g}–{b:g} eV) contains no measured energy.")
 
 
-def _select(od, energies, s, seg, target, name, feature, source, extra) -> Endmember:
+def _select(od, energies, s, seg, maximum_area, target, name, feature, source, extra) -> Endmember:
     if not len(seg.areas):
         raise ValueError(f"{name}: no cluster of at least {seg.minimum_area} pixels was found. "
                          "Lower the minimum area or change the target peak.")
+    keep = np.ones(len(seg.areas), bool) if maximum_area is None else seg.areas <= maximum_area
+    if not keep.any():
+        raise ValueError(f"{name}: every cluster is larger than the maximum of {maximum_area} pixels "
+                         f"(the smallest has {int(seg.areas.min())}). Raise the maximum cluster size.")
+    relabel = np.zeros(len(keep) + 1, np.int32)
+    relabel[1:][keep] = np.arange(1, int(keep.sum()) + 1)
+    labels, profiles = relabel[seg.labels], seg.mean_profiles[keep]
+    excluded = (seg.labels > 0) & (labels == 0)
+    areas = tuple(int(a) for a in seg.areas[keep]); excluded_areas = tuple(int(a) for a in seg.areas[~keep])
     frame = _frame(energies, target)
-    heights = np.array([normalize_spectrum(p, energies, s)[frame] for p in seg.mean_profiles])
+    heights = np.array([normalize_spectrum(p, energies, s)[frame] for p in profiles])
     if s.cluster_rule == CLUSTER_RULES[0]:
         if not np.isfinite(heights).any():
             raise ValueError(f"{name}: no cluster could be normalized. Check the normalization settings.")
         cluster_id = int(np.nanargmax(heights)) + 1
-        region = seg.labels == cluster_id
-        spectrum = seg.mean_profiles[cluster_id - 1]
+        region = labels == cluster_id
+        spectrum = profiles[cluster_id - 1]
     else:
-        cluster_id, region = 1, seg.labels > 0
+        cluster_id, region = 1, labels > 0
         spectrum = np.nanmean(od[:, region], axis=1)
     parameters = {
         "source": source, "threshold": list(seg.threshold), "minimum_area_pixels": seg.minimum_area,
+        "maximum_area_pixels": "No limit" if maximum_area is None else int(maximum_area),
         "connectivity": 4, "profile_source": "OD (analysis input)", "target_peak_eV": float(target),
         "energy_eV": float(np.asarray(energies)[frame]), "cluster_rule": s.cluster_rule,
-        "candidate_clusters": len(seg.areas), "endmember_pixels": int(region.sum()),
+        "candidate_clusters": len(areas), "excluded_cluster_areas": list(excluded_areas),
+         "endmember_pixels": int(region.sum()),
         "wizard_settings": settings_record(s), **extra,
     }
-    return Endmember(name, spectrum, region, seg.labels, feature, source, seg.threshold,
-                     seg.minimum_area, cluster_id, parameters, seg.mean_profiles)
+    return Endmember(name, spectrum, region, labels, feature, source, seg.threshold,
+                     seg.minimum_area, cluster_id, parameters, profiles, excluded, areas, excluded_areas)
 
 
 def settings_record(s: ExtractionSettings) -> dict:
@@ -149,7 +167,7 @@ def extract_primary(od, energies, s: ExtractionSettings) -> Endmember:
     # The small margin keeps grid energies on the edge of the tolerance inside.
     low, high = s.primary_eV - s.primary_tolerance_eV - 1e-6, s.primary_eV + s.primary_tolerance_eV + 1e-6
     seg = segment_clusters(peaks, od, threshold=(low, high), minimum_area=s.primary_min_area)
-    return _select(od, e, s, seg, s.primary_eV, f"PTEE {s.primary_eV:g} eV", peaks,
+    return _select(od, e, s, seg, s.primary_max_area, s.primary_eV, f"PTEE {s.primary_eV:g} eV", peaks,
                    "Peak map (PTEE wizard)", {"extraction": "Peak map"})
 
 
@@ -161,7 +179,7 @@ def extract_secondary(od, energies, s: ExtractionSettings) -> Endmember:
     threshold, mode, zero = histogram_threshold(image)
     seg = segment_clusters(image, od, threshold=(threshold, float(np.nanmax(image))),
                            minimum_area=s.secondary_min_area)
-    return _select(od, e, s, seg, s.secondary_eV, f"PTEE {s.secondary_eV:g} eV", image, "OD - pre-edge",
+    return _select(od, e, s, seg, s.secondary_max_area, s.secondary_eV, f"PTEE {s.secondary_eV:g} eV", image, "OD - pre-edge",
                    {"extraction": "Histogram threshold", "frame_index": frame, "histogram_bins": 256,
                     "histogram_mode": mode, "histogram_first_empty": zero})
 
@@ -173,6 +191,8 @@ def extract_matrix(od, energies, s: ExtractionSettings, others: list[Endmember])
     region = np.isfinite(od).all(axis=0) & (peaks >= s.matrix_min_eV - 1e-6)
     for other in others:
         region &= other.clusters == 0
+        if other.excluded is not None:
+            region &= ~other.excluded
     if not region.any():
         raise ValueError(f"Matrix: no unassigned pixel has its maximum OD at or above {s.matrix_min_eV:g} eV.")
     threshold = (float(s.matrix_min_eV), float(e.max()))

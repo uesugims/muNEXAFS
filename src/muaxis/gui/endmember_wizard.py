@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout
 from ..processing.endmembers import (CLUSTER_RULES, NORMALIZATIONS, Endmember, ExtractionSettings,
                                      endmember_group, extract_matrix, extract_primary, extract_secondary,
                                      normalize_spectrum)
+from .fitting_window import resize_to_screen
 
 PRIMARY_COLOR, SECONDARY_COLOR, MATRIX_COLOR = "#ffd020", "#ff5050", "#50a8ff"
 
@@ -85,7 +86,12 @@ class _ExtractionPage(QWizardPage):
         self.min_area = QSpinBox(); self.min_area.setRange(1, max(1, wizard.od[0].size)); self.min_area.setKeyboardTracking(False)
         self.min_area.setValue(defaults.primary_min_area if tolerance else defaults.secondary_min_area)
         self.min_area.valueChanged.connect(self.recalculate)
-        controls.addWidget(QLabel("Minimum cluster size (pixels)")); controls.addWidget(self.min_area); controls.addStretch()
+        controls.addWidget(QLabel("Minimum cluster size (pixels)")); controls.addWidget(self.min_area)
+        self.max_area = QSpinBox(); self.max_area.setRange(0, max(1, wizard.od[0].size)); self.max_area.setKeyboardTracking(False)
+        self.max_area.setSpecialValueText("No limit"); self.max_area.setValue(0)
+        self.max_area.setToolTip("Larger clusters are not used, e.g. the empty area outside the sample. 0 = no limit.")
+        self.max_area.valueChanged.connect(self.recalculate)
+        controls.addWidget(QLabel("Maximum")); controls.addWidget(self.max_area); controls.addStretch()
         root.addLayout(controls)
         body = QHBoxLayout(); root.addLayout(body, 1)
         self.image_plot = pg.PlotWidget(); self.image_plot.setAspectLocked(True); self.image_plot.invertY(True)
@@ -121,6 +127,7 @@ class _ExtractionPage(QWizardPage):
         feature = member.feature_map; self.image.setImage(np.nan_to_num(feature, nan=float(np.nanmin(feature))))
         rgba = np.zeros((*member.region.shape, 4), np.ubyte)
         rgba[member.clusters > 0] = (0, 220, 220, 130)
+        rgba[member.excluded] = (150, 150, 150, 170)
         rgba[member.region] = (*pg.mkColor(self.color).getRgb()[:3], 255)
         self.overlay.setImage(rgba, levels=(0, 255)); self.image_plot.autoRange()
         energies = self.owner.energies; low, high = member.threshold
@@ -143,6 +150,11 @@ class _ExtractionPage(QWizardPage):
         self.spectra.addItem(pg.InfiniteLine(target, angle=90, pen=pg.mkPen("#ffffff", style=pg.QtCore.Qt.PenStyle.DashLine)))
         text = (f"{len(member.candidates)} clusters found (cyan). The endmember is the mean spectrum of "
                 f"{int(member.region.sum())} pixels (highlighted).")
+        sizes = sorted(member.candidate_areas, reverse=True)
+        text += " Largest clusters: " + ", ".join(map(str, sizes[:5])) + " pixels."
+        if member.excluded_areas:
+            text += (f" Excluded above the maximum size (gray): {len(member.excluded_areas)} "
+                     f"({', '.join(map(str, sorted(member.excluded_areas, reverse=True)[:5]))} pixels).")
         if self.tolerance is None:
             text += f" Threshold {low:.4g}: midway between the histogram mode and the first empty gray value."
         self.status.setText(text)
@@ -191,7 +203,7 @@ class EndmemberWizard(QWizard):
                  input_source: str = "OD", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.energies = np.asarray(energies_eV, float); self.od = np.asarray(od_stack, float); self.input_source = input_source
-        self.setWindowTitle("muNEXAFS — PTEE endmember wizard"); self.resize(1000, 760)
+        self.setWindowTitle("muNEXAFS — PTEE endmember wizard")
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
         defaults = ExtractionSettings(pre_edge_range=tuple(map(float, pre_edge_range)))
         self.settings_page = _SettingsPage(self, defaults)
@@ -204,6 +216,7 @@ class EndmemberWizard(QWizard):
         self.review_page = _ReviewPage(self)
         for page in (self.settings_page, self.primary_page, self.secondary_page, self.review_page):
             self.addPage(page)
+        resize_to_screen(self, 1000, 760)
 
     def _measured(self, value: float) -> float:
         """Nearest measured energy, so that extraction and mapping use exactly the
@@ -219,7 +232,9 @@ class EndmemberWizard(QWizard):
             primary_tolerance_eV=self.primary_page.tolerance.value(), primary_min_area=self.primary_page.min_area.value(),
             secondary_eV=p.secondary.value(), secondary_min_area=self.secondary_page.min_area.value(),
             normalization=p.normalization.currentText(), band=(self._measured(p.band_low.value()), self._measured(p.band_high.value())),
-            cluster_rule=p.rule.currentText(), matrix_min_eV=self._measured(p.matrix_min.value()))
+            cluster_rule=p.rule.currentText(), matrix_min_eV=self._measured(p.matrix_min.value()),
+            primary_max_area=self.primary_page.max_area.value() or None,
+            secondary_max_area=self.secondary_page.max_area.value() or None)
 
     def accept(self) -> None:
         entries = []
