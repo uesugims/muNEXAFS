@@ -81,18 +81,33 @@ def net_absorption_map(
     return result
 
 
+def signal_range(stack: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Maximum minus minimum over all energies of each pixel (NaN if no data)."""
+    stack = np.asarray(stack, dtype=np.float64)
+    finite = np.isfinite(stack)
+    result = np.where(finite, stack, -np.inf).max(axis=0) - np.where(finite, stack, np.inf).min(axis=0)
+    return np.where(finite.any(axis=0), result, np.nan)
+
+
 def peak_map(
-    stack: NDArray[np.float64], energies: NDArray[np.float64], energy_range: tuple[float, float]
+    stack: NDArray[np.float64], energies: NDArray[np.float64], energy_range: tuple[float, float],
+    *, minimum_signal: float = 0.0,
 ) -> NDArray[np.float64]:
     """Return the peak-position (energy) map for each pixel.
 
     The map value is the energy at which that pixel reaches its maximum
     intensity, not the maximum intensity itself.  This is what allows a
     color palette to encode the local peak position.
+
+    Pixels whose signal range (max - min over all energies) does not exceed
+    ``minimum_signal`` carry only noise, e.g. outside the sample, and become
+    NaN.  0 keeps every pixel.
     """
     start, stop = _slice(energies, energy_range)
     selected = np.asarray(stack[start:stop], dtype=np.float64)
     valid = np.isfinite(selected).any(axis=0)
+    if minimum_signal > 0:
+        valid &= signal_range(stack) > minimum_signal
     safe = np.where(np.isfinite(selected), selected, -np.inf)
     peak_index = np.argmax(safe, axis=0)
     result = np.asarray(energies[start:stop], dtype=np.float64)[peak_index]

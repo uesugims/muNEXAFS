@@ -83,6 +83,63 @@ class ExtractionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Raise the maximum"):
             extract_secondary(od, self.e, replace(SETTINGS, secondary_max_area=35))
 
+    def test_lower_ranked_candidates_and_the_record_of_skipped_ones(self):
+        member = extract_primary(self.od, self.e, replace(SETTINGS, primary_rank=2))
+        expected = np.zeros((40, 40), bool); expected[2:8, 2:8] = True
+        np.testing.assert_array_equal(member.region, expected)
+        self.assertEqual((member.candidate_count, member.parameters["candidate_rank"]), (2, 2))
+        skipped, = member.parameters["skipped_candidates"]
+        self.assertEqual((skipped["area_pixels"], skipped["center_row_column"]), (36, [22.5, 4.5]))
+        self.assertGreater(skipped["normalized_OD"], member.parameters["selected_cluster"]["normalized_OD"])
+        self.assertEqual(member.parameters["wizard_settings"]["primary_rank"], 2)
+        with self.assertRaisesRegex(ValueError, "candidate 3 does not exist"):
+            extract_primary(self.od, self.e, replace(SETTINGS, primary_rank=3))
+
+    def test_threshold_uses_the_clipped_whole_image(self):
+        # Pixels scattered around zero pile up at zero, which is the reference mode.
+        r = np.random.default_rng(5); image = np.where(np.arange(100) < 40, r.normal(0, .05, (100, 100)), r.normal(.1, .02, (100, 100)))
+        e = np.array([280.0, 285.0, 291.0, 292.0]); od = np.stack([np.zeros_like(image), image, np.ones_like(image), np.ones_like(image)])
+        s = replace(SETTINGS, pre_edge_range=(280.0, 280.0), secondary_min_area=1)
+        plain = extract_secondary(od, e, s); expected = histogram_threshold(np.maximum(image, 0))
+        self.assertLess(expected[1], 0.01); self.assertEqual(plain.threshold[0], expected[0])
+        # Neither the sample area nor the minimum signal moves the threshold.
+        for changed in (replace(s, sample_area=(40, 0, 60, 100)), replace(s, minimum_signal=0.95)):
+            member = extract_secondary(od, e, changed)
+            self.assertEqual(member.threshold, plain.threshold)
+            self.assertLess((member.clusters > 0).sum(), (plain.clusters > 0).sum() + 1)
+
+    def test_only_the_sample_area_is_used(self):
+        area = (0, 0, 20, 18)                                                      # x, y, width, height
+        s = replace(SETTINGS, sample_area=area); inside = np.zeros((40, 40), bool); inside[:18, :20] = True
+        first = extract_primary(self.od, self.e, s)
+        expected = np.zeros((40, 40), bool); expected[2:8, 2:8] = True              # the richer cluster is outside
+        np.testing.assert_array_equal(first.region, expected)
+        self.assertFalse(extract_matrix(self.od, self.e, s, [first]).region[~inside].any())
+        second = extract_secondary(self.od, self.e, replace(s, sample_area=(20, 5, 20, 20)))
+        self.assertEqual(second.parameters["wizard_settings"]["sample_area"], [20, 5, 20, 20])
+        whole = extract_secondary(self.od, self.e, SETTINGS); self.assertEqual(second.threshold, whole.threshold)
+        window = np.zeros((40, 40), bool); window[5:25, 20:40] = True
+        self.assertFalse((second.clusters > 0)[~window].any())
+        with self.assertRaisesRegex(ValueError, "no valid pixel"):
+            extract_primary(self.od, self.e, replace(SETTINGS, sample_area=(50, 50, 5, 5)))
+
+    def test_low_signal_pixels_are_left_out_of_every_step(self):
+        from muaxis.processing.premap import peak_map, signal_range
+        od = self.od.copy(); outside = np.zeros((40, 40), bool); outside[:, 32:] = True
+        od[:, :, 32:] = np.random.default_rng(3).normal(0, 0.01, (len(self.e), 40, 8))
+        self.assertLess(signal_range(od)[outside].max(), 0.2); self.assertGreater(signal_range(od)[~outside].min(), 0.2)
+        peaks = peak_map(od, self.e, (284.0, 300.0), minimum_signal=0.2)
+        np.testing.assert_array_equal(np.isnan(peaks), outside)
+        self.assertTrue(np.isfinite(peak_map(od, self.e, (284.0, 300.0))).all())     # off by default
+        s = replace(SETTINGS, minimum_signal=0.2, primary_min_area=1)
+        first, second = extract_primary(od, self.e, s), extract_secondary(od, self.e, s)
+        matrix = extract_matrix(od, self.e, s, [first, second])
+        for member in (first, second, matrix):
+            self.assertFalse(((member.clusters > 0) & outside).any())
+        self.assertEqual(first.parameters["wizard_settings"]["minimum_signal"], 0.2)
+        with self.assertRaisesRegex(ValueError, "above the minimum signal"):
+            extract_primary(od, self.e, replace(SETTINGS, minimum_signal=50.0))
+
     def test_histogram_threshold_is_midway_to_the_first_empty_value(self):
         image = np.concatenate([np.zeros(50), np.full(5, 1.0), [256.0]])
         threshold, mode, zero = histogram_threshold(image)
@@ -120,7 +177,7 @@ class WizardTests(unittest.TestCase):
 
     def _finish(self):
         self.win.open_wizard(); wizard = self.win.wizard; wizard.restart()
-        for _ in range(3): wizard.next()
+        for _ in range(4): wizard.next()
         wizard.accept()
         return wizard
 
@@ -152,19 +209,101 @@ class WizardTests(unittest.TestCase):
 
     def test_a_failed_step_blocks_next(self):
         self.win.open_wizard(); wizard = self.win.wizard
-        wizard.settings_page.primary.setValue(283.0); wizard.next()
+        wizard.settings_page.primary.setValue(283.0); wizard.next(); wizard.next()
         self.assertFalse(wizard.primary_page.isComplete())
         self.assertIn("no cluster", wizard.primary_page.status.text())
+        wizard.next(); wizard.next()                                               # even if forced past the disabled button
+        self.assertFalse(wizard.review_page.isComplete()); self.assertIn("missing", wizard.review_page.status.text())
+
+    def test_sample_area_page(self):
+        self.win.open_wizard(); wizard = self.win.wizard; page = wizard.area_page
+        self.assertIsNone(wizard.settings().sample_area)                           # whole image by default
+        page.roi.setPos((3, 1)); page.roi.setSize((30, 35))
+        self.assertEqual(wizard.settings().sample_area, (3, 1, 30, 35))
+        page.boxes[0].setValue(20)                                                 # clamped to the image
+        self.assertEqual(page.area(), (20, 1, 20, 35)); self.assertEqual(page.roi.size().x(), 20)
+        page.set_area((0, 0, 38, 39)); page.signal.setValue(0.3); self.assertIn("left out", page.signal_label.text()); wizard.restart()
+        for _ in range(4): wizard.next()
+        wizard.accept(); wizard.close()
+        self.win.open_wizard()                                                     # offered again next time
+        self.assertEqual(self.win.wizard.area_page.area(), (0, 0, 38, 39)); self.assertEqual(self.win.wizard.settings().minimum_signal, 0.3)
+
+    def test_histogram_shows_mode_threshold_and_first_zero(self):
+        import pyqtgraph as pg
+        self.win.open_wizard(); wizard = self.win.wizard; wizard.restart()
+        for _ in range(3): wizard.next()
+        page = wizard.secondary_page; p = page.member.parameters
+        lines = sorted(i.value() for i in page.histogram.getPlotItem().items if isinstance(i, pg.InfiniteLine))
+        np.testing.assert_allclose(lines, [p["histogram_mode"], p["threshold"][0], p["histogram_first_empty"]])
+
+    def test_next_candidate_buttons(self):
+        self.win.open_wizard(); wizard = self.win.wizard; wizard.restart(); wizard.next(); wizard.next(); page = wizard.primary_page
+        self.assertFalse(page.previous_button.isEnabled()); first = page.member.region
+        page.next_button.click()
+        self.assertEqual(page.rank_label.text(), "Candidate 2 of 2"); self.assertFalse(page.next_button.isEnabled())
+        self.assertFalse((page.member.region & first).any())
+        wizard.next(); wizard.back(); wizard.next(); wizard.back()       # moving between pages keeps the choice
+        self.assertEqual(page.rank, 2)
+        wizard.next(); wizard.next(); wizard.accept()
+        saved = self.saved[0]["PTEE 288.6 eV"]["analysis_parameters"]
+        self.assertEqual((saved["candidate_rank"], len(saved["skipped_candidates"])), (2, 1)); json.dumps(saved)
+        wizard.restart(); wizard.next(); wizard.next(); self.assertEqual(page.rank, 2)
+        page.min_area.setValue(5); self.assertEqual(page.rank, 1)         # new ranking
+        wizard.settings_page.rule.setCurrentText(CLUSTER_RULES[1]); page.recalculate()
+        self.assertFalse(page.next_button.isEnabled())
+
+    def test_od_overlay_changes_only_the_display(self):
+        self._finish(); self.win.run_fit(); before = self.win.result.rgb_y.copy(); item = self.win.map.getImageItem()
+        self.assertFalse(self.win.od_background.isVisible()); self.assertEqual(item.opacity(), 1.0)
+        self.win.overlay_check.setChecked(True); self.win.opacity_slider.setValue(40)
+        self.assertTrue(self.win.od_background.isVisible()); self.assertAlmostEqual(item.opacity(), 0.4)
+        self.assertLess(self.win.od_background.zValue(), item.zValue())
+        self.win.od_brightness_slider.setValue(30)
+        self.assertAlmostEqual(self.win.od_background.opacity(), 0.3); self.assertAlmostEqual(item.opacity(), 0.4)
+        np.testing.assert_allclose(self.win.od_background.image, self.od.mean(axis=0))
+        self.assertEqual(self.win.od_background.boundingRect(), item.boundingRect())
+        self.win.run_fit(); self.assertAlmostEqual(item.opacity(), 0.4)     # kept after a new run
+        np.testing.assert_array_equal(self.win.result.rgb_y, before)
+        self.win.overlay_check.setChecked(False)
+        self.assertFalse(self.win.od_background.isVisible()); self.assertEqual(item.opacity(), 1.0)
+
+    def test_png_is_saved_as_shown(self):
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        self.assertFalse(self.win.save_png.isEnabled()); self._finish(); self.win.run_fit(); self.assertTrue(self.win.save_png.isEnabled())
+        rgba = self.win.result.rgb_y.astype(float); alpha = rgba[..., 3:]
+        with tempfile.TemporaryDirectory() as folder:
+            self.win.image_path = Path(folder) / "scan_PTEE-R2.png"
+            def saved(answer=None):
+                with patch("muaxis.gui.fitting_window.QFileDialog.getSaveFileName", side_effect=lambda *a: (answer or a[2], "")):
+                    self.win.save_shown_png()
+                return {f.name for f in Path(folder).iterdir()}
+            def pixels(name):
+                image = np.asarray(Image.open(Path(folder) / name).convert("RGB"), float)
+                self.assertEqual(image.shape, (1000, 1000, 3))                    # 40 x 40 pixels, 25 times
+                np.testing.assert_array_equal(image, np.repeat(np.repeat(image[::25, ::25], 25, 0), 25, 1))
+                return image[12::25, 12::25] / 255
+            self.assertEqual(saved(), {"scan_PTEE-R2.png"})
+            np.testing.assert_allclose(pixels("scan_PTEE-R2.png"), rgba[..., :3] * alpha, atol=0.02)
+            self.win.overlay_check.setChecked(True); self.win.opacity_slider.setValue(40); self.win.od_brightness_slider.setValue(30)
+            self.assertIn("scan_PTEE-R2_on_OD.png", saved())
+            low, high = self.win.od_background.levels
+            od = np.clip((self.od.mean(axis=0) - low) / (high - low), 0, 1)[..., None] * 0.3
+            np.testing.assert_allclose(pixels("scan_PTEE-R2_on_OD.png"), rgba[..., :3] * alpha * 0.4 + od * (1 - alpha * 0.4), atol=0.03)
+            before = (Path(folder) / "scan_PTEE-R2.png").read_bytes()
+            saved(str(Path(folder) / "scan_PTEE-R2")); self.assertIn("already exists", self.win.status.text())
+            self.assertEqual((Path(folder) / "scan_PTEE-R2.png").read_bytes(), before)
 
     def test_window_can_be_made_small(self):
         self.win.norm.setCurrentText(NORMALIZATIONS[3]); self.win.show(); self.app.processEvents()
         self.win.resize(700, 450); self.app.processEvents()
         self.assertEqual((self.win.width(), self.win.height()), (700, 450))
-        for button in (self.win.run, self.win.save):                    # not hidden by scrolling
+        for button in (self.win.run, self.win.save, self.win.save_png):                    # not hidden by scrolling
             self.assertTrue(self.win.rect().contains(button.mapTo(self.win, button.rect().bottomRight())))
 
     def test_maximum_size_control(self):
-        self.win.open_wizard(); wizard = self.win.wizard; wizard.restart(); wizard.next()
+        self.win.open_wizard(); wizard = self.win.wizard; wizard.restart(); wizard.next(); wizard.next()
         page = wizard.primary_page
         self.assertIsNone(wizard.settings().primary_max_area)
         page.max_area.setValue(35)
@@ -172,15 +311,30 @@ class WizardTests(unittest.TestCase):
         page.max_area.setValue(36)
         self.assertTrue(page.isComplete()); self.assertEqual(wizard.settings().primary_max_area, 36)
 
+    def test_peak_map_minimum_signal_is_kept_in_the_main_window(self):
+        from types import SimpleNamespace
+        from muaxis.gui.premap_window import PreMapWindow
+        scan = SimpleNamespace(energies_eV=self.e); w = MainWindow()
+        with patch.object(w, "_persist_scan_session"):
+            window = PreMapWindow(scan, self.od, "OD"); window.mapsReady.connect(w._set_premap_maps)
+            window.create_maps(); self.assertTrue(np.isfinite(w._premap_maps["Peak map (OD)"]).all())
+            window.signal_spin.setValue(0.6); window.create_maps()
+            self.assertTrue(np.isnan(w._premap_maps["Peak map (OD)"]).any())
+            self.assertEqual((w._premap_config["minimum_signal"], w._minimum_signal()), (0.6, 0.6))
+        window.close(); w.close()
+        fit = FittingWindow(self.e, self.od, {}, pre_edge_range=(280.0, 281.0), minimum_signal=0.6)
+        fit.open_wizard(); self.assertEqual(fit.wizard.settings().minimum_signal, 0.6); fit.wizard.close(); fit.close()
+
     def test_main_window_opens_the_wizard_only_without_endmembers_and_keeps_them(self):
+        from pathlib import Path
         from types import SimpleNamespace
         w = MainWindow()
         with patch.object(w, "_persist_scan_session"), patch.object(w, "_pre_edge_range", return_value=(280.0, 281.0)):
-            w.scan = SimpleNamespace(energies_eV=self.e); w._od_result = SimpleNamespace(optical_density=self.od)
+            w.scan = SimpleNamespace(energies_eV=self.e, header=SimpleNamespace(path=Path("/data/UV_1.hdr"))); w._od_result = SimpleNamespace(optical_density=self.od)
             w.open_fitting_window(); first = w._fitting_windows[-1]
-            self.assertIsNotNone(first.wizard)
+            self.assertIsNotNone(first.wizard); self.assertEqual(first.image_path, Path("/data/UV_1_PTEE-R2.png"))
             first.wizard.restart()
-            for _ in range(3): first.wizard.next()
+            for _ in range(4): first.wizard.next()
             first.wizard.accept()
             self.assertEqual(len(w._segmentation_config["saved_groups"]), 3)
             w.open_fitting_window()

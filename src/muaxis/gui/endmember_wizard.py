@@ -1,6 +1,8 @@
 """Wizard that extracts the PTEE endmembers by fixed, recorded rules."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Signal
@@ -10,6 +12,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout
 from ..processing.endmembers import (CLUSTER_RULES, NORMALIZATIONS, Endmember, ExtractionSettings,
                                      endmember_group, extract_matrix, extract_primary, extract_secondary,
                                      normalize_spectrum)
+from ..processing.premap import signal_range
 from .fitting_window import resize_to_screen
 
 PRIMARY_COLOR, SECONDARY_COLOR, MATRIX_COLOR = "#ffd020", "#ff5050", "#50a8ff"
@@ -69,6 +72,73 @@ class _SettingsPage(QWizardPage):
         self.matrix_check.setChecked(True)
 
 
+class _AreaPage(QWizardPage):
+    """Rectangle around the sample and minimum signal; only the remaining pixels are used."""
+
+    def __init__(self, wizard: "EndmemberWizard", initial: tuple[int, int, int, int] | None, minimum_signal: float) -> None:
+        super().__init__()
+        self.setTitle("Sample area and low-signal pixels")
+        self.setSubTitle("Drag the yellow rectangle, or type its position, so that it contains only the sample. The empty area "
+                         "and the support outside it, and the low-signal pixels (red), are used for neither clusters nor matrix.")
+        self.rows, self.columns = wizard.od.shape[1:]
+        root = QVBoxLayout(self); controls = QHBoxLayout(); self.boxes = []
+        for text, low, high in (("X", 0, self.columns - 1), ("Y", 0, self.rows - 1), ("Width", 1, self.columns), ("Height", 1, self.rows)):
+            box = QSpinBox(); box.setRange(low, high); box.setKeyboardTracking(False); box.valueChanged.connect(self._boxes_changed)
+            controls.addWidget(QLabel(text)); controls.addWidget(box); self.boxes.append(box)
+        whole = QPushButton("Whole image"); whole.clicked.connect(lambda: self.set_area(None)); controls.addWidget(whole)
+        controls.addStretch(); root.addLayout(controls)
+        self.signal = QDoubleSpinBox(); self.signal.setRange(0.0, 100.0); self.signal.setDecimals(3); self.signal.setSingleStep(0.05)
+        self.signal.setSpecialValueText("Off"); self.signal.setValue(minimum_signal); self.signal.setKeyboardTracking(False)
+        self.signal.setToolTip("Pixels whose OD range (maximum − minimum over all energies) is at or below this value are left out. 0 = off.")
+        self.signal_label = QLabel(); signal_row = QHBoxLayout()
+        for widget in (QLabel("Minimum signal (OD max − min)"), self.signal, self.signal_label): signal_row.addWidget(widget)
+        signal_row.addStretch(); root.addLayout(signal_row)
+        self.range_map = signal_range(wizard.od)
+        self.plot = pg.PlotWidget(); self.plot.setAspectLocked(True); self.plot.invertY(True); root.addWidget(self.plot, 1)
+        finite = np.isfinite(wizard.od); count = finite.sum(axis=0)
+        mean = np.divide(np.where(finite, wizard.od, 0.0).sum(axis=0), count, out=np.zeros(count.shape), where=count > 0)
+        low, high = np.percentile(mean, (0.5, 99.5))
+        self.image = pg.ImageItem(mean, axisOrder="row-major", levels=(low, high if high > low else low + 1.0)); self.plot.addItem(self.image)
+        self.low_signal = pg.ImageItem(axisOrder="row-major"); self.plot.addItem(self.low_signal)
+        self.roi = pg.RectROI((0, 0), (self.columns, self.rows), pen=pg.mkPen("#ffd020", width=2), snapSize=1.0,
+                              scaleSnap=True, translateSnap=True, maxBounds=pg.QtCore.QRectF(0, 0, self.columns, self.rows))
+        self.roi.addScaleHandle((0, 0), (1, 1)); self.roi.addScaleHandle((1, 0), (0, 1)); self.roi.addScaleHandle((0, 1), (1, 0))
+        self.plot.addItem(self.roi); self.roi.sigRegionChanged.connect(self._roi_changed)
+        self.signal.valueChanged.connect(self._show_low_signal)
+        self.set_area(initial)
+
+    def _show_low_signal(self, *_: object) -> None:
+        limit = self.signal.value(); low = np.isfinite(self.range_map) & (self.range_map <= limit) & (limit > 0)
+        rgba = np.zeros((*low.shape, 4), np.ubyte); rgba[low] = (255, 60, 60, 150)
+        self.low_signal.setImage(rgba, levels=(0, 255))
+        x, y, width, height = (box.value() for box in self.boxes); inside = low[y:y + height, x:x + width]
+        self.signal_label.setText(f"{int(inside.sum())} pixels ({inside.mean():.1%}) of the area left out" if limit > 0 else "")
+
+    def area(self) -> tuple[int, int, int, int] | None:
+        """(x, y, width, height), or None for the whole image."""
+        area = tuple(box.value() for box in self.boxes)
+        return None if area == (0, 0, self.columns, self.rows) else area
+
+    def set_area(self, area) -> None:
+        x, y, width, height = area or (0, 0, self.columns, self.rows)
+        x, y = min(max(0, int(x)), self.columns - 1), min(max(0, int(y)), self.rows - 1)
+        values = (x, y, min(max(1, int(width)), self.columns - x), min(max(1, int(height)), self.rows - y))
+        for box, value in zip(self.boxes, values):
+            blocked = box.blockSignals(True); box.setValue(value); box.blockSignals(blocked)
+        blocked = self.roi.blockSignals(True)
+        self.roi.setPos(values[:2]); self.roi.setSize(values[2:])
+        self.roi.blockSignals(blocked); self._show_low_signal()
+
+    def _boxes_changed(self, *_: object) -> None:
+        self.set_area(tuple(box.value() for box in self.boxes))
+
+    def _roi_changed(self, *_: object) -> None:
+        position, size = self.roi.pos(), self.roi.size()
+        for box, value in zip(self.boxes, (position.x(), position.y(), size.x(), size.y())):
+            blocked = box.blockSignals(True); box.setValue(int(round(value))); box.blockSignals(blocked)
+        self._show_low_signal()
+
+
 class _ExtractionPage(QWizardPage):
     """Shows one automatic extraction: clusters, histogram and spectra."""
 
@@ -93,6 +163,15 @@ class _ExtractionPage(QWizardPage):
         self.max_area.valueChanged.connect(self.recalculate)
         controls.addWidget(QLabel("Maximum")); controls.addWidget(self.max_area); controls.addStretch()
         root.addLayout(controls)
+        # Candidates are ranked by normalized OD at the target peak.  Any other
+        # change makes a new ranking, so it returns to the first candidate.
+        self.rank, self._ranking_key = 1, None
+        self.previous_button = QPushButton("◀ Previous candidate"); self.previous_button.clicked.connect(lambda: self._step(-1))
+        self.next_button = QPushButton("Next candidate ▶"); self.next_button.clicked.connect(lambda: self._step(1))
+        self.next_button.setToolTip("Skip this cluster (e.g. obvious noise) and use the one with the next highest normalized OD.\nSkipped clusters are recorded with the endmember.")
+        self.rank_label = QLabel(); candidates = QHBoxLayout()
+        for widget in (self.previous_button, self.rank_label, self.next_button): candidates.addWidget(widget)
+        candidates.addStretch(); root.addLayout(candidates)
         body = QHBoxLayout(); root.addLayout(body, 1)
         self.image_plot = pg.PlotWidget(); self.image_plot.setAspectLocked(True); self.image_plot.invertY(True)
         self.image = pg.ImageItem(axisOrder="row-major"); self.overlay = pg.ImageItem(axisOrder="row-major")
@@ -110,17 +189,30 @@ class _ExtractionPage(QWizardPage):
     def isComplete(self) -> bool:
         return self.member is not None
 
+    def _step(self, change: int) -> None:
+        self.rank += change; self.recalculate()
+
     def recalculate(self, *_: object) -> None:
         for plot in (self.histogram, self.spectra):
             plot.clear()
         self.image.clear(); self.overlay.clear(); self.member = None
         settings = self.owner.settings()
+        # Only settings that affect this page's ranking count.
+        other = "secondary_" if self.tolerance is not None else "primary_"
+        key = {k: v for k, v in vars(settings).items() if not k.startswith((other, "matrix_")) and not k.endswith("_rank")}
+        if key != self._ranking_key:
+            self._ranking_key, self.rank = key, 1
+        settings = replace(settings, **{("primary_rank" if self.tolerance is not None else "secondary_rank"): self.rank})
         try:
             self.member = self.extract(self.owner.od, self.owner.energies, settings)
         except ValueError as error:
             self.status.setText(f"<b>{error}</b>")
         else:
             self._show(self.member, settings)
+        count = self.member.candidate_count if self.member is not None else 0
+        ranked = settings.cluster_rule == CLUSTER_RULES[0] and count > 0
+        self.rank_label.setText(f"Candidate {self.rank} of {count}" if ranked else "Candidate —")
+        self.previous_button.setEnabled(ranked and self.rank > 1); self.next_button.setEnabled(ranked and self.rank < count)
         self.completeChanged.emit()
 
     def _show(self, member: Endmember, settings: ExtractionSettings) -> None:
@@ -137,10 +229,17 @@ class _ExtractionPage(QWizardPage):
             width = float(np.min(np.diff(energies))) * 0.9 if len(energies) > 1 else 0.1
             self.histogram.addItem(pg.BarGraphItem(x=values, height=counts, width=width, brush="#8090a0", pen=None))
         else:
-            counts, edges = np.histogram(finite, bins=256)
+            whole = member.histogram_image
+            counts, edges = np.histogram(whole[np.isfinite(whole)], bins=256)
             self.histogram.plot(edges, np.log10(counts + 1), stepMode="center", fillLevel=0, brush="#8090a0", pen=None)
             self.histogram.setLabel("left", "log10(pixels + 1)")
         self.histogram.addItem(pg.LinearRegionItem((low, high), movable=False, brush=(255, 208, 32, 60)))
+        if self.tolerance is None:
+            p = member.parameters
+            for text, value, color, height in (("Mode", p["histogram_mode"], "#60d0ff", 0.92), ("Threshold", low, "#ffd020", 0.80),
+                                               ("First zero", p["histogram_first_empty"], "#ff80ff", 0.68)):
+                self.histogram.addItem(pg.InfiniteLine(value, angle=90, pen=pg.mkPen(color, width=2), label=f"{text} {value:.3g}",
+                                                       labelOpts={"position": height, "color": color, "fill": (0, 0, 0, 180), "anchors": [(0, 0.5), (0, 0.5)]}))
         curves = [normalize_spectrum(row, energies, settings) for row in member.candidates]
         # One polyline, broken by NaN, stays fast for hundreds of clusters.
         self.spectra.plot(np.tile(np.append(energies, np.nan), len(curves)),
@@ -152,11 +251,16 @@ class _ExtractionPage(QWizardPage):
                 f"{int(member.region.sum())} pixels (highlighted).")
         sizes = sorted(member.candidate_areas, reverse=True)
         text += " Largest clusters: " + ", ".join(map(str, sizes[:5])) + " pixels."
+        chosen = member.parameters.get("selected_cluster")
+        if chosen:
+            text += f" Normalized OD at the target peak: {chosen['normalized_OD']:.3g}."
         if member.excluded_areas:
             text += (f" Excluded above the maximum size (gray): {len(member.excluded_areas)} "
                      f"({', '.join(map(str, sorted(member.excluded_areas, reverse=True)[:5]))} pixels).")
         if self.tolerance is None:
-            text += f" Threshold {low:.4g}: midway between the histogram mode and the first empty gray value."
+            p = member.parameters
+            text += (f" Threshold {low:.4g}: midway between the histogram mode ({p['histogram_mode']:.4g}) and the first "
+                     f"gray value above it with zero pixels ({p['histogram_first_empty']:.4g}), from the whole image.")
         self.status.setText(text)
 
 
@@ -177,6 +281,9 @@ class _ReviewPage(QWizardPage):
         self.plot.clear(); self.members = []
         settings, lines = self.owner.settings(), []
         members = [self.owner.primary_page.member, self.owner.secondary_page.member]
+        if None in members:
+            self.status.setText("<b>An endmember is missing. Go back and change its settings.</b>")
+            self.completeChanged.emit(); return
         try:
             if self.owner.settings_page.matrix_check.isChecked():
                 members.append(extract_matrix(self.owner.od, self.owner.energies, settings, members))
@@ -200,13 +307,14 @@ class EndmemberWizard(QWizard):
     endmembersReady = Signal(object, object)
 
     def __init__(self, energies_eV, od_stack, pre_edge_range: tuple[float, float], *,
-                 input_source: str = "OD", parent: QWidget | None = None) -> None:
+                 input_source: str = "OD", sample_area: tuple[int, int, int, int] | None = None, minimum_signal: float = 0.0, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.energies = np.asarray(energies_eV, float); self.od = np.asarray(od_stack, float); self.input_source = input_source
         self.setWindowTitle("muNEXAFS — PTEE endmember wizard")
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
         defaults = ExtractionSettings(pre_edge_range=tuple(map(float, pre_edge_range)))
         self.settings_page = _SettingsPage(self, defaults)
+        self.area_page = _AreaPage(self, sample_area, minimum_signal)
         self.primary_page = _ExtractionPage(
             self, "First endmember", "Pixels whose maximum OD is at the first target peak, grouped into 4-connected clusters.",
             extract_primary, PRIMARY_COLOR, defaults, tolerance=True)
@@ -214,7 +322,7 @@ class EndmemberWizard(QWizard):
             self, "Second endmember", "Pixels above the histogram threshold at the second target peak, grouped into 4-connected clusters.",
             extract_secondary, SECONDARY_COLOR, defaults, tolerance=False)
         self.review_page = _ReviewPage(self)
-        for page in (self.settings_page, self.primary_page, self.secondary_page, self.review_page):
+        for page in (self.settings_page, self.area_page, self.primary_page, self.secondary_page, self.review_page):
             self.addPage(page)
         resize_to_screen(self, 1000, 760)
 
@@ -234,7 +342,9 @@ class EndmemberWizard(QWizard):
             normalization=p.normalization.currentText(), band=(self._measured(p.band_low.value()), self._measured(p.band_high.value())),
             cluster_rule=p.rule.currentText(), matrix_min_eV=self._measured(p.matrix_min.value()),
             primary_max_area=self.primary_page.max_area.value() or None,
-            secondary_max_area=self.secondary_page.max_area.value() or None)
+            secondary_max_area=self.secondary_page.max_area.value() or None,
+            primary_rank=self.primary_page.rank, secondary_rank=self.secondary_page.rank,
+            sample_area=self.area_page.area(), minimum_signal=self.area_page.signal.value())
 
     def accept(self) -> None:
         entries = []

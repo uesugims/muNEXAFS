@@ -14,7 +14,7 @@ from ..processing.multivariate import decompose_stack
 class PreMapWindow(QMainWindow):
     mapsReady = Signal(object)
 
-    def __init__(self, scan: ScanStack, stack: np.ndarray, source_label: str) -> None:
+    def __init__(self, scan: ScanStack, stack: np.ndarray, source_label: str, minimum_signal: float = 0.0) -> None:
         super().__init__()
         self.scan = scan
         self.stack = stack
@@ -44,6 +44,11 @@ class PreMapWindow(QMainWindow):
         form.addRow("Pre-edge end (eV)", self.pre_high_spin)
         form.addRow("Post-edge start (eV)", self.post_low_spin)
         form.addRow("Post-edge end (eV)", self.post_high_spin)
+        self.signal_spin = QDoubleSpinBox(); self.signal_spin.setRange(0.0, 100.0); self.signal_spin.setDecimals(3); self.signal_spin.setSingleStep(0.05)
+        self.signal_spin.setSpecialValueText("Off"); self.signal_spin.setValue(minimum_signal)
+        self.signal_spin.setToolTip("Leave out of the peak map the pixels whose maximum minus minimum over all energies\n"
+                                    "is at or below this value (noise outside the sample). 0 = off.")
+        form.addRow("Peak map: minimum signal (max − min)", self.signal_spin)
         layout.addLayout(form)
         self.denoise_check = QCheckBox("Low-rank reconstruction denoising")
         self.denoise_check.setChecked(False)
@@ -74,7 +79,8 @@ class PreMapWindow(QMainWindow):
             source = denoised
         self.mapsReady.emit({
             "net": net_absorption_map(source, self.scan.energies_eV, pre_edge_range, post_edge_range),
-            "peak": peak_map(source, self.scan.energies_eV, post_edge_range),
+            "peak": peak_map(source, self.scan.energies_eV, post_edge_range, minimum_signal=self.signal_spin.value()),
+            "minimum_signal": self.signal_spin.value(),
             "presub_stack": pre_edge_subtract(source, self.scan.energies_eV, pre_edge_range),
             "pre_edge_range": list(pre_edge_range),
             "post_edge_range": list(post_edge_range),

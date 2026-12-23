@@ -1,10 +1,12 @@
 """RGBY reference-spectrum R² fitting window."""
 from __future__ import annotations
 from dataclasses import replace
+from pathlib import Path
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter, QVBoxLayout, QWidget
+from PySide6.QtCore import QRect, Qt, Signal
+from PySide6.QtGui import QImage, QPainter
+from PySide6.QtWidgets import QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter, QVBoxLayout, QWidget
 from scipy.ndimage import gaussian_filter
 from ..processing.fitting import CHANNEL_PALETTES, DEFAULT_CHANNEL_COLORS, SpectralFitResult, compose_rgby, spectral_r2_map
 from ..report_data import channel_line_color
@@ -22,10 +24,11 @@ class FittingWindow(QMainWindow):
     endmembersReady = Signal(object)  # {label: saved segmentation group}
     channelColorsChanged = Signal(object)  # tuple of four "#rrggbb"
     colors = ("R", "G", "B", "Y")
-    def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD", channel_colors=DEFAULT_CHANNEL_COLORS) -> None:
+    def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD", channel_colors=DEFAULT_CHANNEL_COLORS, minimum_signal: float = 0.0, image_path: Path | None = None) -> None:
         super().__init__(); self.setMinimumSize(0, 0); self.setMinimumWidth(0); self.energies_eV, self.od_stack, self.groups = energies_eV, od_stack, profile_groups; self.pre_edge_range = pre_edge_range; self.result = None
         self.setWindowTitle("muNEXAFS — Peak-Targeted Endmember Extraction (PTEE, + R2 RGBY)")
-        self.input_source = input_source
+        self.input_source = input_source; self.minimum_signal = minimum_signal
+        self.image_path = Path(image_path) if image_path is not None else Path("PTEE-R2.png")  # suggested PNG file
         root = QVBoxLayout(); self.labels=[]; self.profiles=[]; self.color_buttons=[]
         left = QVBoxLayout(); right = QVBoxLayout()
         self.wizard=None; self.wizard_button=QPushButton("Endmember wizard…"); self.wizard_button.setToolTip("Extract the endmembers automatically from two target peaks."); self.wizard_button.clicked.connect(self.open_wizard); right.addWidget(self.wizard_button)
@@ -35,6 +38,14 @@ class FittingWindow(QMainWindow):
         # without rerunning the fit.
         right.addWidget(QLabel("Map colors")); self.palette_combo=QComboBox(); self.palette_combo.addItems([*CHANNEL_PALETTES, "Custom"]); self.palette_combo.setToolTip("Color set for the R, G, B and Y channels.\nClick a channel's color button to choose any other color."); right.addWidget(self.palette_combo)
         self._sync_palette_combo(); self.palette_combo.currentTextChanged.connect(self._palette_selected)
+        # Display only: the map result, its saved copy and the report are unchanged.
+        self.overlay_check=QCheckBox("Show over OD image"); self.overlay_check.setToolTip("Show the map over the mean OD image of all energies (display only).\nPixels with low scores let more of the OD image through."); self.overlay_check.toggled.connect(self._update_overlay); right.addWidget(self.overlay_check)
+        self.opacity_slider=QSlider(Qt.Orientation.Horizontal); self.opacity_slider.setRange(0,100); self.opacity_slider.setValue(60); self.opacity_slider.valueChanged.connect(self._update_overlay); self.opacity_label=QLabel()
+        self.od_brightness_slider=QSlider(Qt.Orientation.Horizontal); self.od_brightness_slider.setRange(0,100); self.od_brightness_slider.setValue(50); self.od_brightness_slider.setToolTip("Brightness of the OD image behind the map (0% = black)."); self.od_brightness_slider.valueChanged.connect(self._update_overlay); self.od_brightness_label=QLabel()
+        overlay_grid=QGridLayout(); overlay_grid.setContentsMargins(0,0,0,0); overlay_grid.setColumnStretch(1,1)
+        for row, (text, slider, value) in enumerate((("Map opacity", self.opacity_slider, self.opacity_label), ("OD brightness", self.od_brightness_slider, self.od_brightness_label))):
+            value.setFixedWidth(value.fontMetrics().horizontalAdvance("100%")+2); overlay_grid.addWidget(QLabel(text),row,0); overlay_grid.addWidget(slider,row,1); overlay_grid.addWidget(value,row,2)
+        self.opacity_widget=QWidget(); self.opacity_widget.setLayout(overlay_grid); right.addWidget(self.opacity_widget)
         # Normalization modes.  Options 2-4 first remove the pre-edge baseline
         # (from both pixels and references) so the map reflects chemistry, not
         # thickness; they then differ in how amplitude is handled:
@@ -62,8 +73,10 @@ class FittingWindow(QMainWindow):
         self.single_phase_check=QCheckBox("Single-phase assignment"); self.single_phase_check.setChecked(False); self.single_phase_check.setToolTip("Assign each pixel to the single highest-R² phase (winner-take-all) instead of a blended mixture."); right.addWidget(self.single_phase_check)
         self.blur_check=QCheckBox("Gaussian blur"); self.blur_check.setChecked(True); right.addWidget(self.blur_check); blur_row=QHBoxLayout(); blur_row.addWidget(QLabel("Radius")); self.blur_radius=QLineEdit("0.7"); self.blur_radius.setMaximumWidth(70); blur_row.addWidget(self.blur_radius); right.addLayout(blur_row)
         self.run=QPushButton("Run"); self.run.clicked.connect(self.run_fit); self.save=QPushButton("Save map"); self.save.setEnabled(False); self.save.clicked.connect(self.save_map); right.addStretch(1)
+        self.save_png=QPushButton("Save PNG as shown…"); self.save_png.setEnabled(False); self.save_png.setToolTip("Save the whole map as a PNG image, with the OD image behind it if it is shown.\nZooming in the view does not crop the image."); self.save_png.clicked.connect(self.save_shown_png)
         self.plot=pg.PlotWidget(title="Reference profiles (RGBY)"); self.plot.setMinimumSize(0,0); self.plot.setLabel("bottom","Energy",units="eV"); self.plot.setLabel("left","OD")
         self.map=pg.ImageView(view=pg.PlotItem()); self.map.setMinimumSize(0,0); self.map.ui.roiBtn.hide(); self.map.ui.menuBtn.hide()
+        self.od_background=pg.ImageItem(axisOrder="row-major"); self.od_background.setZValue(self.map.getImageItem().zValue()-1); self.od_background.setVisible(False); self.map.getView().addItem(self.od_background)
         self.view_splitter=QSplitter(Qt.Orientation.Vertical); self.view_splitter.addWidget(self.plot); self.view_splitter.addWidget(self.map); self.view_splitter.setSizes([280,420]); self.view_splitter.setStretchFactor(0,2); self.view_splitter.setStretchFactor(1,3); left.addWidget(self.view_splitter,1); self.status=QLabel("Select references and Run"); left.addWidget(self.status)
         # The controls scroll, so their height does not limit how small the window
         # can be; Run and Save stay visible below them.
@@ -73,17 +86,27 @@ class FittingWindow(QMainWindow):
         # Always wide enough for the controls (band row included), so only vertical scrolling is needed.
         right.setContentsMargins(0,0,6,0); band_row.setContentsMargins(0,0,0,0); self.controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.controls_scroll.setMinimumWidth(max(controls.minimumSizeHint().width(), self.norm_band_widget.minimumSizeHint().width()+6)+self.controls_scroll.verticalScrollBar().sizeHint().width())
-        side=QWidget(); side_layout=QVBoxLayout(side); side_layout.setContentsMargins(0,0,0,0); side_layout.addWidget(self.controls_scroll,1); side_layout.addWidget(self.run); side_layout.addWidget(self.save)
+        side=QWidget(); side_layout=QVBoxLayout(side); side_layout.setContentsMargins(0,0,0,0); side_layout.addWidget(self.controls_scroll,1); side_layout.addWidget(self.run); side_layout.addWidget(self.save); side_layout.addWidget(self.save_png)
         views=QWidget(); left.setContentsMargins(0,0,0,0); views.setLayout(left)
         self.body_splitter=QSplitter(Qt.Orientation.Horizontal); self.body_splitter.addWidget(views); self.body_splitter.addWidget(side); self.body_splitter.setStretchFactor(0,1); self.body_splitter.setStretchFactor(1,0); self.body_splitter.setSizes([820,260]); self.body_splitter.setCollapsible(1,False); root.addWidget(self.body_splitter)
         central=QWidget(); central.setMinimumSize(0,0); central.setLayout(root); self.setCentralWidget(central); resize_to_screen(self, 1100, 760)
+        self._update_overlay()
         for i in range(4): self._profiles_changed(i)
     def open_wizard(self):
         from .endmember_wizard import EndmemberWizard
         if self.wizard is not None and self.wizard.isVisible():
             self.wizard.raise_(); self.wizard.activateWindow(); return
-        self.wizard = EndmemberWizard(self.energies_eV, self.od_stack, self._pre_range(), input_source=self.input_source, parent=self)
+        area, signal = self._last_selection()
+        self.wizard = EndmemberWizard(self.energies_eV, self.od_stack, self._pre_range(), input_source=self.input_source, sample_area=area, minimum_signal=signal, parent=self)
         self.wizard.endmembersReady.connect(self._add_endmembers); self.wizard.show()
+    def _last_selection(self):
+        """(sample area, minimum signal) of the most recent wizard endmember, offered again
+        on the next run; before the first run, the minimum signal of the peak map."""
+        for group in reversed(list(self.groups.values())):
+            settings = (group.get("analysis_parameters") or {}).get("wizard_settings")
+            if settings:
+                return settings.get("sample_area"), float(settings.get("minimum_signal") or 0.0)
+        return None, self.minimum_signal
     def _add_endmembers(self, entries, settings):
         """Register wizard endmembers, assign them to channels and use the same
         normalization for mapping as for the extraction."""
@@ -107,6 +130,20 @@ class FittingWindow(QMainWindow):
     def channel_colors(self):
         """Current R, G, B, Y display colours as "#rrggbb"."""
         return tuple(button.color().name() for button in self.color_buttons)
+    def _update_overlay(self, *_):
+        """Show or hide the mean OD image behind the map and set the map opacity and OD brightness."""
+        show = self.overlay_check.isChecked(); opacity = self.opacity_slider.value(); brightness = self.od_brightness_slider.value()
+        self.opacity_widget.setEnabled(show); self.opacity_label.setText(f"{opacity}%"); self.od_brightness_label.setText(f"{brightness}%")
+        if show and self.od_background.image is None:
+            od = np.asarray(self.od_stack, float); finite = np.isfinite(od); count = finite.sum(axis=0)
+            mean = np.divide(np.where(finite, od, 0.0).sum(axis=0), count, out=np.full(count.shape, np.nan), where=count > 0)
+            if count.any():
+                low, high = np.nanpercentile(mean, (0.5, 99.5))       # ignore a few extreme pixels
+                self.od_background.setImage(np.nan_to_num(mean, nan=low), levels=(low, high if high > low else low + 1.0))
+                if self.result is None: self.map.getView().autoRange()
+        # The view behind it is black, so opacity acts as brightness.
+        self.od_background.setVisible(show); self.od_background.setOpacity(brightness / 100)
+        self.map.getImageItem().setOpacity(opacity / 100 if show else 1.0)
     def _sync_palette_combo(self):
         colors = self.channel_colors()
         name = next((n for n, c in CHANNEL_PALETTES.items() if c == colors), "Custom")
@@ -233,7 +270,41 @@ class FittingWindow(QMainWindow):
                             channel_colors=self.channel_colors()),
             raw_references=raw_refs, analysis_parameters=parameters,
         )
-        self.map.setImage(self.result.rgb_y,autoLevels=False,autoRange=True,levels=(0.0,1.0)); self.status.setText(f"{classifier} RGBY map ready"); self.save.setEnabled(True); self.resultReady.emit(self.result)
+        self.map.setImage(self.result.rgb_y,autoLevels=False,autoRange=True,levels=(0.0,1.0)); self.status.setText(f"{classifier} RGBY map ready"); self.save.setEnabled(True); self.save_png.setEnabled(True); self.resultReady.emit(self.result)
+
+    def shown_image(self) -> QImage:
+        """The whole map with the displayed colors, opacity and OD background on black.
+
+        Each measured pixel becomes a square block of equal size, so that the
+        longer side has at least 1000 pixels and stays sharp when placed in a figure.
+        """
+        item = self.map.getImageItem(); height, width = self.result.rgb_y.shape[:2]
+        scale = max(1, -(-1000 // max(height, width)))
+        image = QImage(width * scale, height * scale, QImage.Format.Format_RGB32); image.fill(Qt.GlobalColor.black)
+        painter = QPainter(image)
+        for layer in (self.od_background, item):
+            if layer.image is not None and (layer is item or self.overlay_check.isChecked()):
+                layer.render(); painter.setOpacity(layer.opacity())
+                painter.drawImage(QRect(0, 0, image.width(), image.height()), layer.qimage)
+        painter.end()
+        return image
+
+    def save_shown_png(self):
+        if self.result is None:
+            return
+        name = self.image_path.stem + ("_on_OD" if self.overlay_check.isChecked() else "") + ".png"
+        selected, _ = QFileDialog.getSaveFileName(self, "Save PNG as shown", str(self.image_path.with_name(name)), "PNG image (*.png)")
+        if not selected:
+            return
+        path = Path(selected)
+        if path.suffix.lower() != ".png":
+            path = path.with_name(path.name + ".png")
+            if path.exists():                       # the dialog asked only about the name without .png
+                self.status.setText(f"Not saved: {path.name} already exists"); return
+        if self.shown_image().save(str(path), "PNG"):
+            self.image_path = path.with_name(self.image_path.name); self.status.setText(f"Saved {path}")
+        else:
+            self.status.setText(f"Could not save {path}")
 
     def save_map(self):
         if self.result is not None:

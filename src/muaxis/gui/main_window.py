@@ -921,7 +921,8 @@ class MainWindow(QMainWindow):
         try:
             self._set_premap_maps({
                 "net": net_absorption_map(source_stack, energies, pre_edge_range, post_edge_range),
-                "peak": peak_map(source_stack, energies, post_edge_range),
+                "peak": peak_map(source_stack, energies, post_edge_range, minimum_signal=self._minimum_signal()),
+                "minimum_signal": self._minimum_signal(),
                 "presub_stack": pre_edge_subtract(source_stack, energies, pre_edge_range),
                 "pre_edge_range": list(pre_edge_range),
                 "post_edge_range": list(post_edge_range),
@@ -932,6 +933,11 @@ class MainWindow(QMainWindow):
             # Degenerate energy axes (e.g. a single frame) simply skip the map.
             pass
 
+    def _minimum_signal(self) -> float:
+        """Low-signal limit of the current peak map (0 = off)."""
+        value = (self._premap_config or {}).get("minimum_signal", 0.0)
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
     def open_premap_window(self) -> None:
         if self.scan is None:
             return
@@ -941,7 +947,7 @@ class MainWindow(QMainWindow):
         else:
             stack = self.scan.transmission
             source = "Transmission"
-        viewer = PreMapWindow(self.scan, stack, source)
+        viewer = PreMapWindow(self.scan, stack, source, self._minimum_signal())
         self._premap_windows.append(viewer)
         viewer.mapsReady.connect(self._set_premap_maps)
         viewer.destroyed.connect(lambda: self._child_window_closed("premap", viewer))
@@ -964,6 +970,7 @@ class MainWindow(QMainWindow):
         self._premap_config = {
             "pre_edge_range": list(payload.get("pre_edge_range", [])),
             "post_edge_range": list(payload.get("post_edge_range", [])),
+            "minimum_signal": float(payload.get("minimum_signal", 0.0)),
             "source": source,
         }
         if "multivariate" in payload:
@@ -1041,7 +1048,7 @@ class MainWindow(QMainWindow):
         groups = {}
         if isinstance(self._segmentation_config, dict):
             groups = self._segmentation_config.get("saved_groups", {}) or {}
-        viewer = FittingWindow(self.scan.energies_eV, self._analysis_stack if self._analysis_stack is not None else self._od_result.optical_density, groups, pre_edge_range=self._pre_edge_range(), input_source="Low-rank reconstructed OD" if self._analysis_stack is not None else "OD", channel_colors=self._load_channel_colors())  # type: ignore[attr-defined]
+        viewer = FittingWindow(self.scan.energies_eV, self._analysis_stack if self._analysis_stack is not None else self._od_result.optical_density, groups, pre_edge_range=self._pre_edge_range(), input_source="Low-rank reconstructed OD" if self._analysis_stack is not None else "OD", channel_colors=self._load_channel_colors(), minimum_signal=self._minimum_signal(), image_path=self.scan.header.path.with_name(self.scan.header.path.stem + "_PTEE-R2.png"))  # type: ignore[attr-defined]
         viewer.channelColorsChanged.connect(self._save_channel_colors)
         viewer.endmembersReady.connect(self._add_endmember_groups)
         self._fitting_windows.append(viewer); viewer.resultReady.connect(self._set_fitting_result); viewer.destroyed.connect(lambda: self._child_window_closed("fitting", viewer)); viewer.show(); self._rebuild_window_menu()
@@ -1453,7 +1460,8 @@ class MainWindow(QMainWindow):
                 post_edge_range = tuple(float(v) for v in premap["post_edge_range"])
                 self._set_premap_maps({
                     "net": net_absorption_map(source, self.scan.energies_eV, pre_edge_range, post_edge_range),
-                    "peak": peak_map(source, self.scan.energies_eV, post_edge_range),
+                    "peak": peak_map(source, self.scan.energies_eV, post_edge_range, minimum_signal=float(premap.get("minimum_signal", 0.0))),
+                    "minimum_signal": float(premap.get("minimum_signal", 0.0)),
                     "presub_stack": pre_edge_subtract(source, self.scan.energies_eV, pre_edge_range),
                     "pre_edge_range": list(pre_edge_range), "post_edge_range": list(post_edge_range),
                     "source": source_label,

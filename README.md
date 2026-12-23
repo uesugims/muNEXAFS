@@ -255,7 +255,9 @@ denoising); pressing its button re-creates the maps.
 2. Enter the pre-edge range (Pre-edge start / end) and post-edge range
    (Post-edge start / end) so they bracket the absorption edge.
 3. Optionally enable denoising and set the method and number of components.
-4. Press "Create net absorption + peak maps".
+4. Optionally set "Peak map: minimum signal" to leave out the pixels whose maximum minus
+   minimum over all energies is at or below the value (noise outside the sample; 0 = off).
+   Then press "Create net absorption + peak maps".
 5. `Net absorption map (…)`, `Peak map (…)`, and `OD - pre-edge (…)` are added to
    the layer list. The 2-D maps allow palette / level adjustment, and
    `OD - pre-edge` can be shown per energy.
@@ -351,6 +353,9 @@ R² and rendered as a colour map (`muaxis.processing.fitting.spectral_r2_map`).
 - A **score floor** clips `[floor, 1]` to `[0, 1]` as each channel's weight. The Y
   channel is added to R and G to form the displayed colour. The
   weight is stored as straight alpha, so on black it is the pixel's brightness.
+- **Show over OD image** (checkbox, off by default) shows the map over the mean OD image
+  of all energies, with adjustable map opacity and OD brightness. It is display only: the saved map, the main
+  window and the report are unchanged.
 - **Single-phase assignment** (checkbox): by default a pixel can show a blend of
   channels (a mixture). Enable this to assign each pixel to the single
   highest-scoring reference (winner-take-all), so the map shows one phase per
@@ -381,17 +386,25 @@ If no endmember is saved yet, opening PTEE starts a wizard (also available from 
 
 1. **Settings**: first and second target peaks (default 288.6 and 285.0 eV),
    normalization (default: pre-edge subtraction + mean over 291–292 eV) and pre-edge range.
-2. **First endmember**: pixels whose maximum OD lies within ± tolerance of the first peak
+2. **Sample area**: a rectangle around the sample (default: the whole image). Pixels outside
+   it are used for neither clusters nor matrix. "Minimum signal" also leaves out the pixels whose OD
+   range (max − min) is at or below the value, shown in red. The last values are offered
+   again on the next run.
+3. **First endmember**: pixels whose maximum OD lies within ± tolerance of the first peak
    are grouped into 4-connected clusters.
-3. **Second endmember**: the OD − pre-edge image at the second peak is thresholded midway
+4. **Second endmember**: the OD − pre-edge image at the second peak is thresholded midway
    between the mode of its 256-bin histogram and the first empty gray value above it, then
-   grouped in the same way.
-4. **Review**: the matrix is the mean of the unassigned pixels whose maximum OD is at or
+   grouped in the same way. The histogram is that of the whole image with negative values
+   clipped to zero, so the threshold does not depend on the sample area or the minimum signal.
+   The plot marks the mode, the threshold and the first empty value.
+5. **Review**: the matrix is the mean of the unassigned pixels whose maximum OD is at or
    above 291.5 eV.
 
-In steps 2 and 3 the endmember is the mean OD of the cluster with the highest normalized OD
+In steps 3 and 4 the endmember is the mean OD of the cluster with the highest normalized OD
 at the target peak (or, optionally, of all clusters). Small clusters are noisier and can win
-by chance, so raise the minimum cluster size if the spectrum is noisy. If the empty area
+by chance, so raise the minimum cluster size if the spectrum is noisy. If the chosen cluster
+is obviously noise, "Next candidate" takes the one with the next highest normalized OD; its
+rank and the skipped clusters (size, position, normalized OD) are saved and reported. If the empty area
 outside the sample is selected, set the maximum cluster size below its size (the page lists
 the largest clusters); excluded clusters are shown in gray and are not used for the matrix
 either. Finish saves the
@@ -413,7 +426,10 @@ for mapping; then continue from step 4 below. The settings also appear in the re
    Color-blind safe), or click the color button beside R / G / B / Y to pick any
    color. The map is recolored without rerunning, and the colors are remembered
    for the next scan.
-7. Press "Save map" to add `PTEE RGBY map` to the main window's layer list.
+7. "Save PNG as shown…" saves the whole map as a PNG image as displayed, including the OD image
+   if "Show over OD image" is on. Each measured pixel is enlarged to a square block so that the
+   longer side has at least 1000 pixels.
+8. Press "Save map" to add `PTEE RGBY map` to the main window's layer list.
 8. To export the map as PNG, check "PTEE-R2" under "Raw image folders" in the report
    window. "Black background for map images" (on by default) makes the PNG match the
    screen; turn it off to keep transparency.
