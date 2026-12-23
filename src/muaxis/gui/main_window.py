@@ -16,7 +16,7 @@ import pyqtgraph as pg
 # region.  Select ``row-major`` once, before any ImageItem is created, so that
 # screen X = column and screen Y = row throughout the app.
 pg.setConfigOption("imageAxisOrder", "row-major")
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -95,6 +95,41 @@ class ImageWindow(QMainWindow):
             f"{self.scan.energies_eV[frame]:.6g} eV"
         )
 
+
+class _RoiDrawViewBox(pg.ViewBox):
+    """Dragging with the left button draws a rectangle instead of moving the image.
+
+    Shift + drag (or the middle button) still moves it; the wheel zooms.
+    """
+
+    rectangleDrawn = Signal(object)  # QRectF in image coordinates
+
+    def mouseDragEvent(self, ev, axis=None) -> None:
+        if (axis is not None or ev.button() != Qt.MouseButton.LeftButton
+                or ev.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            super().mouseDragEvent(ev, axis)
+            return
+        ev.accept()
+        start, end = ev.buttonDownPos(), ev.pos()
+        if ev.isFinish():
+            self.rbScaleBox.hide()
+            self.rectangleDrawn.emit(QRectF(self.mapToView(start), self.mapToView(end)).normalized())
+        else:
+            self.updateScaleBox(start, end)
+
+
+class _SpectrumROI(pg.RectROI):
+    """Spectrum ROI that a right-click removes."""
+
+    def mouseClickEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.RightButton and not self.isMoving:
+            ev.accept()
+            self.removeClicked()    # emits sigRemoveRequested after this event
+        else:
+            super().mouseClickEvent(ev)
+
+
+ROI_COLORS = ("#42d77d", "#ff8a65", "#64b5f6", "#ce93d8", "#ffd54f", "#4dd0e1")
 
 # Sections of the saved session that hold analysis results.
 SESSION_ANALYSIS_KEYS = ("od", "registration", "premap", "premap_display", "segmentation", "fitting")
@@ -255,7 +290,9 @@ class MainWindow(QMainWindow):
     def _build_central_view(self) -> None:
         central = QWidget(self)
         layout = QVBoxLayout(central)
-        self.image_view = pg.ImageView(view=pg.PlotItem())
+        view_box = _RoiDrawViewBox()
+        view_box.rectangleDrawn.connect(self._draw_spectrum_roi)
+        self.image_view = pg.ImageView(view=pg.PlotItem(viewBox=view_box))
         self.image_view.ui.roiBtn.hide()
         self.image_view.ui.menuBtn.hide()
         self.image_view.setMinimumSize(600, 450)
@@ -812,7 +849,6 @@ class MainWindow(QMainWindow):
         height, width = self.scan.transmission.shape[1:]
         roi_width = max(4, min(20, width // 8))
         roi_height = max(4, min(20, height // 8))
-        colors = ["#42d77d", "#ff8a65", "#64b5f6", "#ce93d8", "#ffd54f", "#4dd0e1"]
         index = len(self._spectrum_rois)
         if bounds is None:
             x, y, w, h = ((width - roi_width) / 2 + index * 4,
@@ -820,10 +856,10 @@ class MainWindow(QMainWindow):
                           roi_width, roi_height)
         else:
             x, y, w, h = bounds
-        roi = pg.RectROI(
+        roi = _SpectrumROI(
             [x, y],
             [w, h],
-            pen=pg.mkPen(colors[index % len(colors)], width=2),
+            pen=pg.mkPen(ROI_COLORS[index % len(ROI_COLORS)], width=2),
             movable=True,
             resizable=True,
         )
@@ -831,14 +867,15 @@ class MainWindow(QMainWindow):
         roi.show()
         self._spectrum_rois.append(roi)
         self.image_view.getView().addItem(roi, ignoreBounds=True)
-        roi.sigRegionChanged.connect(self._spectrum_roi_changed)
+        roi.sigRegionChanged.connect(self._update_spectrum)
+        roi.sigRegionChangeFinished.connect(self._persist_roi_change)   # once per drag
+        roi.sigRemoveRequested.connect(self.remove_spectrum_roi)
         self._spectrum_curves.append(
             self.spectrum_plot.plot(
-                pen=pg.mkPen(colors[index % len(colors)], width=2),
+                pen=pg.mkPen(ROI_COLORS[index % len(ROI_COLORS)], width=2),
                 name=f"ROI {index + 1}",
             )
         )
-        self.image_view.getView().setMouseEnabled(x=False, y=False)
         self.clear_roi_action.setEnabled(True)
         self._update_spectrum()
         self._persist_scan_session()
@@ -851,13 +888,37 @@ class MainWindow(QMainWindow):
             self.spectrum_plot.removeItem(curve)
         self._spectrum_rois.clear()
         self._spectrum_curves.clear()
-        self.image_view.getView().setMouseEnabled(x=True, y=True)
         self.clear_roi_action.setEnabled(False)
         self._update_spectrum()
         self._persist_scan_session()
 
-    def _spectrum_roi_changed(self) -> None:
+    def _draw_spectrum_roi(self, rectangle: QRectF) -> None:
+        """Make a new ROI of the whole pixels touched by a drawn rectangle."""
+        if self.scan is None or self.scan.transmission is None:
+            return
+        height, width = self.scan.transmission.shape[1:]
+        x0, x1 = max(0, int(np.floor(rectangle.left()))), min(width, int(np.ceil(rectangle.right())))
+        y0, y1 = max(0, int(np.floor(rectangle.top()))), min(height, int(np.ceil(rectangle.bottom())))
+        if x1 > x0 and y1 > y0:                 # not entirely outside the image
+            self.create_spectrum_roi((x0, y0, x1 - x0, y1 - y0))
+
+    def remove_spectrum_roi(self, roi: pg.RectROI) -> None:
+        """Remove one ROI; the others keep their order and are numbered again."""
+        if roi not in self._spectrum_rois:
+            return
+        index = self._spectrum_rois.index(roi)
+        self._spectrum_rois.pop(index)
+        self.image_view.getView().removeItem(roi)
+        roi.deleteLater()
+        self.spectrum_plot.removeItem(self._spectrum_curves.pop(index))
+        for i, (other, curve) in enumerate(zip(self._spectrum_rois, self._spectrum_curves)):
+            pen = pg.mkPen(ROI_COLORS[i % len(ROI_COLORS)], width=2)
+            other.setPen(pen); curve.setPen(pen)
+        self.clear_roi_action.setEnabled(bool(self._spectrum_rois))
         self._update_spectrum()
+        self._persist_scan_session()
+
+    def _persist_roi_change(self, *_: object) -> None:
         self._persist_scan_session()
 
     def open_image_window(self) -> None:
@@ -1741,31 +1802,31 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             return
         self.window_menu.addSeparator()
-        for index, viewer in enumerate(self._image_windows, 1):
-            action = QAction(f"Image window {index}", self)
-            action.triggered.connect(viewer.raise_)
-            action.triggered.connect(viewer.activateWindow)
-            self.window_menu.addAction(action)
-        for index, viewer in enumerate(self._od_windows, 1):
-            action = QAction(f"OD window {index}", self)
-            action.triggered.connect(viewer.raise_)
-            action.triggered.connect(viewer.activateWindow)
-            self.window_menu.addAction(action)
-        for index, viewer in enumerate(self._registration_windows, 1):
-            action = QAction(f"Registration window {index}", self)
-            action.triggered.connect(viewer.raise_)
-            action.triggered.connect(viewer.activateWindow)
-            self.window_menu.addAction(action)
-        for index, viewer in enumerate(self._premap_windows, 1):
-            action = QAction(f"Pre-map window {index}", self)
-            action.triggered.connect(viewer.raise_)
-            action.triggered.connect(viewer.activateWindow)
-            self.window_menu.addAction(action)
-        for index, viewer in enumerate(self._segmentation_windows, 1):
-            action = QAction(f"Segmentation window {index}", self)
-            action.triggered.connect(viewer.raise_)
-            action.triggered.connect(viewer.activateWindow)
-            self.window_menu.addAction(action)
+        self.window_menu.addAction("Main window").triggered.connect(lambda: self._bring_to_front(self))
+        for name, windows in (("Image", self._image_windows), ("OD", self._od_windows),
+                              ("Registration", self._registration_windows), ("Pre-map", self._premap_windows),
+                              ("Segmentation", self._segmentation_windows), ("PTEE-R2", self._fitting_windows),
+                              ("PTEE wizard", [w.wizard for w in self._fitting_windows if w.wizard is not None]),
+                              ("PCA + clustering", self._multivariate_windows), ("Save report", self._report_windows)):
+            shown = [viewer for viewer in windows if self._is_shown(viewer)]
+            for index, viewer in enumerate(shown, 1):
+                action = self.window_menu.addAction(f"{name} {index}" if len(shown) > 1 else name)
+                action.triggered.connect(lambda _=False, v=viewer: self._bring_to_front(v))
+
+    @staticmethod
+    def _is_shown(viewer: QWidget) -> bool:
+        """Closed windows may stay in the lists, hidden or already deleted by Qt."""
+        try:
+            return viewer.isVisible()            # also true for a minimized window
+        except RuntimeError:
+            return False
+
+    def _bring_to_front(self, viewer: QWidget) -> None:
+        if not self._is_shown(viewer):
+            return
+        if viewer.isMinimized():
+            viewer.setWindowState(viewer.windowState() & ~Qt.WindowState.WindowMinimized)
+        viewer.raise_(); viewer.activateWindow()
 
     def _load_recent_scans(self) -> None:
         try:

@@ -5,9 +5,13 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from pathlib import Path
+import time
 import unittest
+from unittest.mock import patch
 
 import numpy as np
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 from muaxis.io.stxm import FrameMetadata, ScanHeader, ScanStack
@@ -67,6 +71,46 @@ class MainWindowFrameAndProfileTests(unittest.TestCase):
         self.assertEqual(len(self.w._spectrum_curves), 1)
         self.w.clear_spectrum_roi()
         self.assertTrue(self.w.whole_image_curve.isVisible())
+
+    def _mouse(self, start, end=None, button=Qt.MouseButton.LeftButton, modifiers=Qt.KeyboardModifier.NoModifier):
+        """Real mouse events at image coordinates: a drag, or a click without ``end``."""
+        view = self.w.image_view.ui.graphicsView; box = self.w.image_view.getView().getViewBox()
+        at = lambda p: view.mapFromScene(box.mapViewToScene(QPointF(*p)))
+        def send(kind, p, pressed, held):
+            QApplication.sendEvent(view.viewport(), QMouseEvent(kind, QPointF(at(p)), QPointF(view.viewport().mapToGlobal(at(p))), pressed, held, modifiers))
+        none = Qt.MouseButton.NoButton
+        send(QEvent.Type.MouseMove, start, none, none); send(QEvent.Type.MouseButtonPress, start, button, button)
+        if end is not None:
+            for f in (0.3, 0.6, 1.0):
+                time.sleep(0.02)                     # pyqtgraph limits the rate of move events
+                send(QEvent.Type.MouseMove, [a + f * (b - a) for a, b in zip(start, end)], none, button)
+        send(QEvent.Type.MouseButtonRelease, end or start, button, none); self.app.processEvents(); self.app.processEvents()
+
+    def _bounds(self):
+        return [self.w._roi_bounds(r, 10, 9) for r in self.w._spectrum_rois]
+
+    def test_drag_draws_moves_and_right_click_removes_rois(self):
+        self.w.resize(1200, 1000); self.w.show(); self.app.processEvents(); box = self.w.image_view.getView().getViewBox()
+        view = box.viewRect(); self._mouse((1.2, 1.2), (3.8, 4.8)); self._mouse((8.8, 7.8), (5.2, 5.2))     # any direction
+        self.assertEqual(self._bounds(), [(1, 1, 4, 5), (5, 5, 9, 8)]); self.assertEqual(box.viewRect().center(), view.center())  # not moved
+        saves = []
+        with patch.object(self.w, "_persist_scan_session", lambda **k: saves.append(1)):
+            self._mouse((2.5, 3.0), (4.5, 3.0))                                                        # inside: move it
+        self.assertEqual(len(saves), 1); self.assertEqual(len(self._bounds()), 2)
+        x0, y0, x1, y1 = self._bounds()[0]; self.assertGreaterEqual(x0, 2); self.assertEqual(y0, 1)
+        kept = self.w._spectrum_rois[1]; self._mouse((4.5, 3.0), button=Qt.MouseButton.RightButton)
+        self.assertEqual(self.w._spectrum_rois, [kept]); self.assertEqual(len(self.w._spectrum_curves), 1)
+        self.assertEqual(kept.pen.color().name(), "#42d77d")                                           # now ROI 1
+        self._mouse((7.0, 6.5), button=Qt.MouseButton.RightButton)
+        self.assertFalse(self.w._spectrum_rois); self.assertTrue(self.w.whole_image_curve.isVisible())
+        self.assertFalse(self.w.clear_roi_action.isEnabled())
+
+    def test_drawing_is_clipped_and_shift_drag_moves_the_image(self):
+        self.w.resize(1200, 1000); self.w.show(); self.app.processEvents(); box = self.w.image_view.getView().getViewBox()
+        self.w._draw_spectrum_roi(QRectF(-5, -5, 3, 3)); self.assertFalse(self.w._spectrum_rois)
+        self.w._draw_spectrum_roi(QRectF(-5, 6.5, 8, 20)); self.assertEqual(self._bounds(), [(0, 6, 3, 9)])
+        view = box.viewRect(); self._mouse((5, 2), (7, 3), modifiers=Qt.KeyboardModifier.ShiftModifier)
+        self.assertNotEqual(box.viewRect(), view); self.assertEqual(len(self.w._spectrum_rois), 1)
 
     def test_frame_box_jumps_and_clamps(self):
         self.w.frame_edit.setText("5")

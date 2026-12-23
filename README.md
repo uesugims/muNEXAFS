@@ -132,14 +132,17 @@ Segmentation / PTEE(-R²) cannot be chosen until OD has been computed).
   (transmission or OD) is shown as a dashed grey curve. As soon as one or more
   spectrum ROIs exist, the whole-image mean is hidden and replaced by the
   per-ROI mean spectra. This is mirrored in the report output.
-- **Spectrum ROI**: `ROI ▸ Select spectrum ROI` places a rectangular ROI whose
-  mean spectrum is plotted. Multiple ROIs can be placed.
+- **Spectrum ROI**: drag on the image to draw a rectangular ROI whose mean spectrum is
+  plotted. Multiple ROIs can be drawn. Drag inside an ROI to move it, drag its corner handle
+  to resize it, and right-click it to remove it. `ROI ▸ Clear spectrum ROI` removes all.
+- **Moving the image**: Shift + drag moves the image and the mouse wheel zooms.
 - **Spectrum normalization**: the combo box below the plot selects `None` /
   `Each plot min–max` / `Two energy values` (normalize at two energies E1, E2).
 - **Map display**: when a pre-map is shown, the palette (Jet / Fire / Grayscale /
   Peak energy, the colors of the published peak maps fixed to 280–300 eV and the
   default for peak maps)
   and the levels in the right-hand histogram can be adjusted.
+- **Window menu**: lists every open window; choosing one brings it to the front.
 - **Edit menu**: Undo, Redo, Cut, Copy, Paste, Clear and Select all act on the text field that
   has the focus.
 - **Clearing saved data**: `Edit ▸ Clear data…` lists the saved endmembers and segmentations, the

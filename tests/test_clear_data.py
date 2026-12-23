@@ -122,6 +122,23 @@ class ClearDataTests(unittest.TestCase):
         summary = self.w.summary_box; summary.setPlainText("text"); run(summary, "Clear"); self.assertEqual(summary.toPlainText(), "text")
         edit = next(a.menu() for a in self.w.menuBar().actions() if a.text() == "Edit"); self.assertIs(edit.actions()[-1], self.w.clear_data_action)
 
+    def _window_menu(self):
+        self.w.window_menu.aboutToShow.emit()
+        return {a.text(): a for a in self.w.window_menu.actions() if a.text()}
+
+    def test_window_menu_lists_every_open_window(self):
+        w = self.w; before = list(self._window_menu()); self.assertIn("Main window", before)
+        w.open_fitting_window(); w.open_segmentation_window(); w.open_multivariate_window(); w.open_report_window()
+        fitting = w._fitting_windows[-1]; fitting.open_wizard()
+        opened = {"PTEE-R2", "PTEE wizard", "Segmentation", "PCA + clustering", "Save report"}
+        self.assertEqual(set(self._window_menu()) - set(before), opened)
+        fitting.showMinimized(); self._window_menu()["PTEE-R2"].trigger(); self.assertFalse(fitting.isMinimized())
+        w.open_fitting_window(); menu = self._window_menu(); self.assertIn("PTEE-R2 1", menu); self.assertIn("PTEE-R2 2", menu)
+        w._fitting_windows[-1].close(); self.assertIn("PTEE-R2", self._window_menu())
+        fitting.wizard.close(); w._close_analysis_windows()
+        for report in list(w._report_windows): report.close()
+        self.app.processEvents(); self.assertEqual(list(self._window_menu()), before)
+
     def test_ptee_controls_are_in_rows(self):
         self.w.open_fitting_window(); f = self.w._fitting_windows[-1]; f.norm.setCurrentIndex(3); f.show(); self.app.processEvents()
         def row(*widgets):
