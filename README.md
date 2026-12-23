@@ -374,7 +374,28 @@ R² and rendered as a colour map (`muaxis.processing.fitting.spectral_r2_map`).
      the total carbon amount; averaging several energies suppresses the photon
      noise that a single normalization energy would carry).
 
-**Operation**
+**Endmember wizard**
+
+If no endmember is saved yet, opening PTEE starts a wizard (also available from the
+"Endmember wizard…" button). The same OD stack and settings always give the same result.
+
+1. **Settings**: first and second target peaks (default 288.6 and 285.0 eV),
+   normalization (default: pre-edge subtraction + mean over 291–292 eV) and pre-edge range.
+2. **First endmember**: pixels whose maximum OD lies within ± tolerance of the first peak
+   are grouped into 4-connected clusters.
+3. **Second endmember**: the OD − pre-edge image at the second peak is thresholded midway
+   between the mode of its 256-bin histogram and the first empty gray value above it, then
+   grouped in the same way.
+4. **Review**: the matrix is the mean of the unassigned pixels whose maximum OD is at or
+   above 291.5 eV.
+
+In steps 2 and 3 the endmember is the mean OD of the cluster with the highest normalized OD
+at the target peak (or, optionally, of all clusters). Small clusters are noisier and can win
+by chance, so raise the minimum cluster size if the spectrum is noisy. Finish saves the
+endmembers with all settings, assigns them to Y, R and B, and selects the same normalization
+for mapping; then continue from step 4 below. The settings also appear in the report.
+
+**Operation (manual endmembers)**
 
 1. Save the reference mean spectra in Segmentation first.
 2. Open `Process ▸ PTEE(-R²)`.

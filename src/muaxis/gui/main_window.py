@@ -1043,7 +1043,18 @@ class MainWindow(QMainWindow):
             groups = self._segmentation_config.get("saved_groups", {}) or {}
         viewer = FittingWindow(self.scan.energies_eV, self._analysis_stack if self._analysis_stack is not None else self._od_result.optical_density, groups, pre_edge_range=self._pre_edge_range(), input_source="Low-rank reconstructed OD" if self._analysis_stack is not None else "OD", channel_colors=self._load_channel_colors())  # type: ignore[attr-defined]
         viewer.channelColorsChanged.connect(self._save_channel_colors)
+        viewer.endmembersReady.connect(self._add_endmember_groups)
         self._fitting_windows.append(viewer); viewer.resultReady.connect(self._set_fitting_result); viewer.destroyed.connect(lambda: self._child_window_closed("fitting", viewer)); viewer.show(); self._rebuild_window_menu()
+        if not groups:
+            viewer.open_wizard()
+
+    def _add_endmember_groups(self, groups: object) -> None:
+        """Keep wizard endmembers alongside the saved segmentations, so that they
+        persist with the scan and appear in Segmentation and the report."""
+        config = dict(self._segmentation_config or {})
+        config["saved_groups"] = {**(config.get("saved_groups") or {}), **groups}  # type: ignore[dict-item]
+        self._segmentation_config = config
+        self._persist_scan_session()
 
     def _load_channel_colors(self) -> tuple[str, ...]:
         """Last used PTEE map colours, shared by all scans so that figures of

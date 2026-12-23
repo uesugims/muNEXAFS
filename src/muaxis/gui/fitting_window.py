@@ -11,6 +11,7 @@ from ..report_data import channel_line_color
 
 class FittingWindow(QMainWindow):
     resultReady = Signal(object)
+    endmembersReady = Signal(object)  # {label: saved segmentation group}
     channelColorsChanged = Signal(object)  # tuple of four "#rrggbb"
     colors = ("R", "G", "B", "Y")
     def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD", channel_colors=DEFAULT_CHANNEL_COLORS) -> None:
@@ -19,6 +20,7 @@ class FittingWindow(QMainWindow):
         self.input_source = input_source
         root = QVBoxLayout(); self.labels=[]; self.profiles=[]; self.color_buttons=[]
         body = QHBoxLayout(); left = QVBoxLayout(); right = QVBoxLayout()
+        self.wizard=None; self.wizard_button=QPushButton("Endmember wizard…"); self.wizard_button.setToolTip("Extract the endmembers automatically from two target peaks."); self.wizard_button.clicked.connect(self.open_wizard); right.addWidget(self.wizard_button)
         for color in self.colors:
             channel=QLabel(color); channel.setFixedWidth(12); label=QComboBox(); label.setMinimumWidth(0); label.addItem("None"); label.addItems(list(self.groups)); profile=QComboBox(); profile.setMinimumWidth(0); self.labels.append(label); self.profiles.append(profile); index=len(self.labels)-1; label.currentTextChanged.connect(lambda _, i=index: self._profiles_changed(i)); profile.currentIndexChanged.connect(self._plot_refs); button=pg.ColorButton(color=channel_colors[index]); button.colorDialog.setOption(QColorDialog.ColorDialogOption.ShowAlphaChannel, False); button.setToolTip(f"Display color of the {color} channel"); button.sigColorChanged.connect(self._colors_changed); self.color_buttons.append(button); channel_row=QHBoxLayout(); channel_row.addWidget(channel); channel_row.addWidget(button, 1); right.addLayout(channel_row); right.addWidget(label); right.addWidget(profile)
         # Channel colours are display only: changing them recolours the finished map
@@ -56,6 +58,32 @@ class FittingWindow(QMainWindow):
         self.map=pg.ImageView(view=pg.PlotItem()); self.map.setMinimumSize(0,0); self.map.ui.roiBtn.hide(); self.map.ui.menuBtn.hide(); left.addWidget(self.map,3); self.status=QLabel("Select references and Run"); left.addWidget(self.status); body.addLayout(left,4); body.addLayout(right,1); root.addLayout(body)
         central=QWidget(); central.setMinimumSize(0,0); central.setLayout(root); self.setCentralWidget(central)
         for i in range(4): self._profiles_changed(i)
+    def open_wizard(self):
+        from .endmember_wizard import EndmemberWizard
+        if self.wizard is not None and self.wizard.isVisible():
+            self.wizard.raise_(); self.wizard.activateWindow(); return
+        self.wizard = EndmemberWizard(self.energies_eV, self.od_stack, self._pre_range(), input_source=self.input_source, parent=self)
+        self.wizard.endmembersReady.connect(self._add_endmembers); self.wizard.show()
+    def _add_endmembers(self, entries, settings):
+        """Register wizard endmembers, assign them to channels and use the same
+        normalization for mapping as for the extraction."""
+        self.pre_edge_range = settings.pre_edge_range
+        self.norm.setCurrentText(settings.normalization)
+        energies = np.asarray(self.energies_eV, float)
+        for combo, value in zip((self.norm_lo, self.norm_hi), sorted(settings.band)):
+            combo.setCurrentIndex(int(np.argmin(np.abs(energies - value))))
+        added = {}; self.groups = dict(self.groups)
+        for channel, name, group in entries:
+            label, number = name, 2
+            while label in self.groups:                       # never overwrite saved spectra
+                label = f"{name} ({number})"; number += 1
+            self.groups[label] = added[label] = group
+            for combo in self.labels: combo.addItem(label)
+            self.labels[self.colors.index(channel)].setCurrentText(label)
+        used = {channel for channel, _, _ in entries}
+        for channel, combo in zip(self.colors, self.labels):
+            if channel not in used: combo.setCurrentText("None")
+        self.status.setText("Endmembers registered. Press Run to map."); self.endmembersReady.emit(added)
     def channel_colors(self):
         """Current R, G, B, Y display colours as "#rrggbb"."""
         return tuple(button.color().name() for button in self.color_buttons)

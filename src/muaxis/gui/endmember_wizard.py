@@ -1,0 +1,230 @@
+"""Wizard that extracts the PTEE endmembers by fixed, recorded rules."""
+from __future__ import annotations
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
+                               QPushButton, QSpinBox, QVBoxLayout, QWidget, QWizard, QWizardPage)
+
+from ..processing.endmembers import (CLUSTER_RULES, NORMALIZATIONS, Endmember, ExtractionSettings,
+                                     endmember_group, extract_matrix, extract_primary, extract_secondary,
+                                     normalize_spectrum)
+
+PRIMARY_COLOR, SECONDARY_COLOR, MATRIX_COLOR = "#ffd020", "#ff5050", "#50a8ff"
+
+
+def _energy_box(value: float, step: float = 0.1) -> QDoubleSpinBox:
+    box = QDoubleSpinBox(); box.setRange(0.0, 10000.0); box.setDecimals(2); box.setSingleStep(step)
+    box.setSuffix(" eV"); box.setValue(value); box.setKeyboardTracking(False)
+    return box
+
+
+def _range_row(low: QWidget, high: QWidget) -> QWidget:
+    holder = QWidget(); row = QHBoxLayout(holder); row.setContentsMargins(0, 0, 0, 0)
+    row.addWidget(low); row.addWidget(QLabel("to")); row.addWidget(high); row.addStretch()
+    return holder
+
+
+class _SettingsPage(QWizardPage):
+    def __init__(self, wizard: "EndmemberWizard", defaults: ExtractionSettings) -> None:
+        super().__init__()
+        self.setTitle("Target peaks and normalization")
+        self.setSubTitle("The endmembers are extracted from these settings by fixed rules. "
+                         "The settings are saved with the endmembers and appear in the report.")
+        form = QFormLayout(self); self.defaults = defaults
+        self.primary = _energy_box(defaults.primary_eV); form.addRow("First target peak", self.primary)
+        self.secondary = _energy_box(defaults.secondary_eV); form.addRow("Second target peak", self.secondary)
+        self.normalization = QComboBox(); self.normalization.addItems(NORMALIZATIONS)
+        self.normalization.setCurrentText(defaults.normalization); form.addRow("Normalization", self.normalization)
+        self.band_low, self.band_high = (_energy_box(v) for v in defaults.band)
+        self.band_row = _range_row(self.band_low, self.band_high); form.addRow("Normalize over", self.band_row)
+        self.pre_low, self.pre_high = (_energy_box(v) for v in defaults.pre_edge_range)
+        form.addRow("Pre-edge range", _range_row(self.pre_low, self.pre_high))
+        self.rule = QComboBox(); self.rule.addItems(CLUSTER_RULES); self.rule.setCurrentText(defaults.cluster_rule)
+        self.rule.setToolTip("How the endmember is taken from the clusters found at a target peak.")
+        form.addRow("Endmember from", self.rule)
+        self.matrix_check = QCheckBox("Also extract the matrix from the unassigned pixels"); self.matrix_check.setChecked(True)
+        form.addRow("Matrix", self.matrix_check)
+        self.matrix_min = _energy_box(defaults.matrix_min_eV)
+        self.matrix_min.setToolTip("Only unassigned pixels whose maximum OD is at or above this energy are averaged.")
+        form.addRow("Matrix: maximum OD at or above", self.matrix_min)
+        reset = QPushButton("Reset to defaults"); reset.clicked.connect(self.reset); form.addRow("", reset)
+        self.normalization.currentTextChanged.connect(lambda _: self._sync()); self.matrix_check.toggled.connect(lambda _: self._sync())
+        self._sync()
+
+    def _sync(self) -> None:
+        self.band_row.setEnabled(self.normalization.currentText() == NORMALIZATIONS[3])
+        self.matrix_min.setEnabled(self.matrix_check.isChecked())
+
+    def reset(self) -> None:
+        d = self.defaults
+        for box, value in ((self.primary, d.primary_eV), (self.secondary, d.secondary_eV),
+                           (self.band_low, d.band[0]), (self.band_high, d.band[1]),
+                           (self.pre_low, d.pre_edge_range[0]), (self.pre_high, d.pre_edge_range[1]),
+                           (self.matrix_min, d.matrix_min_eV)):
+            box.setValue(value)
+        self.normalization.setCurrentText(d.normalization); self.rule.setCurrentText(d.cluster_rule)
+        self.matrix_check.setChecked(True)
+
+
+class _ExtractionPage(QWizardPage):
+    """Shows one automatic extraction: clusters, histogram and spectra."""
+
+    def __init__(self, wizard: "EndmemberWizard", title: str, subtitle: str, extract, color: str,
+                 defaults: ExtractionSettings, *, tolerance: bool) -> None:
+        super().__init__()
+        self.owner, self.extract, self.color = wizard, extract, color
+        self.member: Endmember | None = None
+        self.setTitle(title); self.setSubTitle(subtitle)
+        root = QVBoxLayout(self); controls = QHBoxLayout()
+        self.tolerance = _energy_box(defaults.primary_tolerance_eV, 0.05) if tolerance else None
+        if self.tolerance is not None:
+            controls.addWidget(QLabel("Peak within ±")); controls.addWidget(self.tolerance)
+            self.tolerance.valueChanged.connect(self.recalculate)
+        self.min_area = QSpinBox(); self.min_area.setRange(1, max(1, wizard.od[0].size)); self.min_area.setKeyboardTracking(False)
+        self.min_area.setValue(defaults.primary_min_area if tolerance else defaults.secondary_min_area)
+        self.min_area.valueChanged.connect(self.recalculate)
+        controls.addWidget(QLabel("Minimum cluster size (pixels)")); controls.addWidget(self.min_area); controls.addStretch()
+        root.addLayout(controls)
+        body = QHBoxLayout(); root.addLayout(body, 1)
+        self.image_plot = pg.PlotWidget(); self.image_plot.setAspectLocked(True); self.image_plot.invertY(True)
+        self.image = pg.ImageItem(axisOrder="row-major"); self.overlay = pg.ImageItem(axisOrder="row-major")
+        self.image_plot.addItem(self.image); self.image_plot.addItem(self.overlay); body.addWidget(self.image_plot, 1)
+        right = QVBoxLayout(); body.addLayout(right, 1)
+        self.histogram = pg.PlotWidget(); self.histogram.setLabel("left", "Pixels"); right.addWidget(self.histogram, 1)
+        self.histogram.setLabel("bottom", "Energy of maximum OD (eV)" if tolerance else "OD − pre-edge at the target peak")
+        self.spectra = pg.PlotWidget(); self.spectra.setLabel("bottom", "Energy (eV)"); self.spectra.setLabel("left", "Normalized OD")
+        right.addWidget(self.spectra, 1)
+        self.status = QLabel(); self.status.setWordWrap(True); root.addWidget(self.status)
+
+    def initializePage(self) -> None:
+        self.recalculate()
+
+    def isComplete(self) -> bool:
+        return self.member is not None
+
+    def recalculate(self, *_: object) -> None:
+        for plot in (self.histogram, self.spectra):
+            plot.clear()
+        self.image.clear(); self.overlay.clear(); self.member = None
+        settings = self.owner.settings()
+        try:
+            self.member = self.extract(self.owner.od, self.owner.energies, settings)
+        except ValueError as error:
+            self.status.setText(f"<b>{error}</b>")
+        else:
+            self._show(self.member, settings)
+        self.completeChanged.emit()
+
+    def _show(self, member: Endmember, settings: ExtractionSettings) -> None:
+        feature = member.feature_map; self.image.setImage(np.nan_to_num(feature, nan=float(np.nanmin(feature))))
+        rgba = np.zeros((*member.region.shape, 4), np.ubyte)
+        rgba[member.clusters > 0] = (0, 220, 220, 130)
+        rgba[member.region] = (*pg.mkColor(self.color).getRgb()[:3], 255)
+        self.overlay.setImage(rgba, levels=(0, 255)); self.image_plot.autoRange()
+        energies = self.owner.energies; low, high = member.threshold
+        finite = feature[np.isfinite(feature)]
+        if self.tolerance is not None:
+            values, counts = np.unique(finite, return_counts=True)
+            width = float(np.min(np.diff(energies))) * 0.9 if len(energies) > 1 else 0.1
+            self.histogram.addItem(pg.BarGraphItem(x=values, height=counts, width=width, brush="#8090a0", pen=None))
+        else:
+            counts, edges = np.histogram(finite, bins=256)
+            self.histogram.plot(edges, np.log10(counts + 1), stepMode="center", fillLevel=0, brush="#8090a0", pen=None)
+            self.histogram.setLabel("left", "log10(pixels + 1)")
+        self.histogram.addItem(pg.LinearRegionItem((low, high), movable=False, brush=(255, 208, 32, 60)))
+        curves = [normalize_spectrum(row, energies, settings) for row in member.candidates]
+        # One polyline, broken by NaN, stays fast for hundreds of clusters.
+        self.spectra.plot(np.tile(np.append(energies, np.nan), len(curves)),
+                          np.concatenate([np.append(c, np.nan) for c in curves]), pen=pg.mkPen("#707880"), connect="finite")
+        self.spectra.plot(energies, normalize_spectrum(member.spectrum, energies, settings), pen=pg.mkPen(self.color, width=3))
+        target = member.parameters["target_peak_eV"]
+        self.spectra.addItem(pg.InfiniteLine(target, angle=90, pen=pg.mkPen("#ffffff", style=pg.QtCore.Qt.PenStyle.DashLine)))
+        text = (f"{len(member.candidates)} clusters found (cyan). The endmember is the mean spectrum of "
+                f"{int(member.region.sum())} pixels (highlighted).")
+        if self.tolerance is None:
+            text += f" Threshold {low:.4g}: midway between the histogram mode and the first empty gray value."
+        self.status.setText(text)
+
+
+class _ReviewPage(QWizardPage):
+    def __init__(self, wizard: "EndmemberWizard") -> None:
+        super().__init__()
+        self.owner = wizard; self.members: list[Endmember] = []
+        self.setTitle("Review the endmembers")
+        self.setSubTitle("Finish registers these endmembers and assigns them to the Y, R and B channels.")
+        root = QVBoxLayout(self); self.plot = pg.PlotWidget(); self.plot.addLegend()
+        self.plot.setLabel("bottom", "Energy (eV)"); self.plot.setLabel("left", "Normalized OD"); root.addWidget(self.plot, 1)
+        self.status = QLabel(); self.status.setWordWrap(True); root.addWidget(self.status)
+
+    def isComplete(self) -> bool:
+        return bool(self.members)
+
+    def initializePage(self) -> None:
+        self.plot.clear(); self.members = []
+        settings, lines = self.owner.settings(), []
+        members = [self.owner.primary_page.member, self.owner.secondary_page.member]
+        try:
+            if self.owner.settings_page.matrix_check.isChecked():
+                members.append(extract_matrix(self.owner.od, self.owner.energies, settings, members))
+        except ValueError as error:
+            self.status.setText(f"<b>{error}</b><br>Go back to change the limit or turn off the matrix.")
+        else:
+            self.members = members
+            for member, color, channel in zip(members, (PRIMARY_COLOR, SECONDARY_COLOR, MATRIX_COLOR), "YRB"):
+                self.plot.plot(self.owner.energies, normalize_spectrum(member.spectrum, self.owner.energies, settings),
+                               pen=pg.mkPen(color, width=2), name=member.name)
+                lines.append(f"{channel}: {member.name} — mean of {int(member.region.sum())} pixels")
+            shared = int((members[0].region & members[1].region).sum())
+            if shared:
+                lines.append(f"<b>Warning: the first two endmembers share {shared} pixels, so they may be the same phase.</b>")
+            self.status.setText("<br>".join(lines))
+        self.completeChanged.emit()
+
+
+class EndmemberWizard(QWizard):
+    """Emits ``endmembersReady([(channel, name, group), ...], settings)`` on Finish."""
+    endmembersReady = Signal(object, object)
+
+    def __init__(self, energies_eV, od_stack, pre_edge_range: tuple[float, float], *,
+                 input_source: str = "OD", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.energies = np.asarray(energies_eV, float); self.od = np.asarray(od_stack, float); self.input_source = input_source
+        self.setWindowTitle("muNEXAFS — PTEE endmember wizard"); self.resize(1000, 760)
+        self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
+        defaults = ExtractionSettings(pre_edge_range=tuple(map(float, pre_edge_range)))
+        self.settings_page = _SettingsPage(self, defaults)
+        self.primary_page = _ExtractionPage(
+            self, "First endmember", "Pixels whose maximum OD is at the first target peak, grouped into 4-connected clusters.",
+            extract_primary, PRIMARY_COLOR, defaults, tolerance=True)
+        self.secondary_page = _ExtractionPage(
+            self, "Second endmember", "Pixels above the histogram threshold at the second target peak, grouped into 4-connected clusters.",
+            extract_secondary, SECONDARY_COLOR, defaults, tolerance=False)
+        self.review_page = _ReviewPage(self)
+        for page in (self.settings_page, self.primary_page, self.secondary_page, self.review_page):
+            self.addPage(page)
+
+    def _measured(self, value: float) -> float:
+        """Nearest measured energy, so that extraction and mapping use exactly the
+        same frames.  Values outside the scan are kept and rejected later."""
+        if not self.energies.min() - 0.01 <= value <= self.energies.max() + 0.01:
+            return value
+        return float(self.energies[np.argmin(np.abs(self.energies - value))])
+
+    def settings(self) -> ExtractionSettings:
+        p = self.settings_page
+        return ExtractionSettings(
+            pre_edge_range=(self._measured(p.pre_low.value()), self._measured(p.pre_high.value())), primary_eV=p.primary.value(),
+            primary_tolerance_eV=self.primary_page.tolerance.value(), primary_min_area=self.primary_page.min_area.value(),
+            secondary_eV=p.secondary.value(), secondary_min_area=self.secondary_page.min_area.value(),
+            normalization=p.normalization.currentText(), band=(self._measured(p.band_low.value()), self._measured(p.band_high.value())),
+            cluster_rule=p.rule.currentText(), matrix_min_eV=self._measured(p.matrix_min.value()))
+
+    def accept(self) -> None:
+        entries = []
+        for channel, member in zip("YRB", self.review_page.members):
+            group = endmember_group(member); group["analysis_parameters"]["input_source"] = self.input_source
+            entries.append((channel, member.name, group))
+        self.endmembersReady.emit(entries, self.settings())
+        super().accept()
