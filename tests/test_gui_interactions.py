@@ -38,6 +38,27 @@ def _scan(n_energy=6, h=9, w=10, seed=0):
     return ScanStack(header, tuple(Path(f"/tmp/f{i}.xim") for i in range(n_energy)), trans, None, None)
 
 
+def _drag(plot, start_eV, end_eV):
+    """Drag with the left mouse button from one energy to another."""
+    view = plot.getPlotItem().vb
+    y = float(np.mean(view.viewRange()[1]))
+    points = [plot.mapFromScene(view.mapViewToScene(QPointF(x, y))) for x in np.linspace(start_eV, end_eV, 6)]
+    target = plot.viewport()
+
+    def send(kind, point, button, buttons):
+        QApplication.sendEvent(target, QMouseEvent(kind, QPointF(point), QPointF(target.mapToGlobal(point)), button, buttons,
+                                                   Qt.KeyboardModifier.NoModifier))
+        QApplication.processEvents()
+
+    left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+    send(QEvent.Type.MouseMove, points[0], none, none)
+    send(QEvent.Type.MouseButtonPress, points[0], left, left)
+    for point in points[1:]:
+        time.sleep(0.02)
+        send(QEvent.Type.MouseMove, point, none, left)
+    send(QEvent.Type.MouseButtonRelease, points[-1], left, none)
+
+
 class MainWindowFrameAndProfileTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -346,6 +367,41 @@ class FittingBandNormalizationTests(unittest.TestCase):
         self.win.color_buttons[2].setColor("#3399ff")
         self.assertEqual(self.win.palette_combo.currentText(), "Custom")
         np.testing.assert_allclose(sent[-1].rgb_y[0, 0, :3], [0.2, 0.6, 1.0], atol=1e-5)
+
+    def test_custom_colors_survive_choosing_a_preset(self):
+        from muaxis.processing.fitting import CHANNEL_PALETTES
+        self.win.palette_combo.setCurrentText("Custom")                       # none chosen yet
+        self.assertEqual(self.win.palette_combo.currentText(), "Standard")
+        self.win.color_buttons[2].setColor("#3399ff"); custom = self.win.channel_colors()
+        self.win.palette_combo.setCurrentText("Bright")
+        self.assertEqual(self.win.channel_colors(), CHANNEL_PALETTES["Bright"])
+        self.win.palette_combo.setCurrentText("Custom")
+        self.assertEqual(self.win.channel_colors(), custom)
+        self.assertEqual(self.win.palette_combo.currentText(), "Custom")
+        w = MainWindow()
+        with tempfile.TemporaryDirectory() as tmp:
+            w._channel_color_path = Path(tmp) / "colors.json"
+            w._channel_color_path.write_text('["#ff0000", "#00ff00", "#55aaff", "#ffff00"]')      # older format
+            self.assertEqual(w._load_custom_colors()[2], "#55aaff")
+            w._save_channel_colors(CHANNEL_PALETTES["Bright"])
+            self.assertEqual(w._load_channel_colors(), CHANNEL_PALETTES["Bright"])
+            self.assertEqual(w._load_custom_colors()[2], "#55aaff")
+        w.close()
+
+    def test_dragging_the_spectrum_shows_the_energy(self):
+        self.win.labels[0].setCurrentText("G"); self.win.show()
+        for _ in range(3):                      # the axis takes its final width after the first drawing
+            self.win.grab(); QApplication.processEvents()
+        self.assertFalse(self.win.energy_line.isVisible())
+        before = self.win.plot.viewRange()
+        _drag(self.win.plot, 285.04, 288.62)
+        self.assertTrue(self.win.energy_line.isVisible())
+        self.assertAlmostEqual(self.win.energy_line.value(), 288.6)
+        self.assertEqual(self.win.energy_line.label.textItem.toPlainText(), "288.6 eV")
+        np.testing.assert_allclose(self.win.plot.viewRange(), before)         # not moved
+        self.win.norm.setCurrentIndex(1)                                      # redraws the plot
+        self.assertIn(self.win.energy_line, self.win.plot.getPlotItem().items)
+        self.win.close()
 
     def test_main_window_remembers_map_colors(self):
         w = MainWindow()

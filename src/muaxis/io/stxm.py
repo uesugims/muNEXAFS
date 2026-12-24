@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
-from typing import Literal
+from typing import Callable, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -223,6 +223,7 @@ def read_stxm_scan(
     load_i0: bool = True,
     load_shifts: bool = True,
     missing_companion: Literal["ignore", "error"] = "ignore",
+    progress: Callable[[int, int], None] | None = None,
 ) -> ScanStack:
     """Read one UVSOR STXM scan directory.
 
@@ -236,6 +237,9 @@ def read_stxm_scan(
     missing_companion:
         Controls whether absent optional ``i0.txt`` / ``drift.txt`` files are
         ignored or reported as an error.
+    progress:
+        Called as ``progress(images_read, total)`` before the first image and
+        after each one.  An exception it raises stops the reading.
     """
 
     header = read_header(header_path)
@@ -250,6 +254,8 @@ def read_stxm_scan(
     if load_images:
         matrices: list[NDArray[np.float64]] = []
         expected_shape: tuple[int, int] | None = None
+        if progress is not None:
+            progress(0, len(frame_paths))
         for path in frame_paths:
             matrix = _read_image(path)
             if expected_shape is None:
@@ -259,6 +265,8 @@ def read_stxm_scan(
                     f"Inconsistent image shape in {path.name}: {matrix.shape}, expected {expected_shape}"
                 )
             matrices.append(matrix)
+            if progress is not None:
+                progress(len(matrices), len(frame_paths))
         transmission = np.stack(matrices)
 
     def companion(name: str, loader: object) -> NDArray[np.float64] | None:

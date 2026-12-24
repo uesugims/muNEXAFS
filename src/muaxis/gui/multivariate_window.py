@@ -24,6 +24,8 @@ from ..processing.multivariate import (
     nnls_reconstruct,
 )
 
+from .display_only import DisplayOnlyBanner, disconnect_all
+
 CLUSTER_METHOD = "PCA + clustering"
 SCATTER_MAX_POINTS = 20000
 
@@ -178,18 +180,22 @@ class _Worker(QObject):
 class MultivariateWindow(QMainWindow):
     resultReady = Signal(object)
 
-    def __init__(self, energies_eV: np.ndarray, stack: np.ndarray, *, input_source: str = "OD") -> None:
+    def __init__(self, energies_eV: np.ndarray, stack: np.ndarray, *, input_source: str = "OD", scan_name: str = "") -> None:
         super().__init__()
         self.energies_eV = energies_eV; self.stack = stack; self.result = None
-        self.setWindowTitle(f"muNEXAFS — PCA + clustering (input: {input_source})"); self.resize(1150, 760); self.setMinimumSize(0, 0)
+        self.setWindowTitle("muNEXAFS — " + (f"{scan_name} — " if scan_name else "") + f"PCA + clustering (input: {input_source})"); self.resize(1150, 760); self.setMinimumSize(0, 0)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.input_source = input_source
         self.thread = None
         self.worker = None
         self._cancel_event = threading.Event()
         self._close_pending = False
+        self.scan_name = scan_name; self.frozen = False
 
         root = QVBoxLayout()
+        self.banner = DisplayOnlyBanner(); root.addWidget(self.banner)
+        self.controls = QWidget(); control_rows = QVBoxLayout(self.controls); control_rows.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.controls)
         controls = QHBoxLayout()
         controls.addWidget(QLabel("Method"))
         self.method = QComboBox()
@@ -209,7 +215,7 @@ class MultivariateWindow(QMainWindow):
         self.run = QPushButton("Run"); self.run.clicked.connect(self.run_analysis); controls.addWidget(self.run)
         self.stop = QPushButton("Stop"); self.stop.setEnabled(False); self.stop.clicked.connect(self.stop_analysis)
         controls.addWidget(self.stop)
-        root.addLayout(controls)
+        control_rows.addLayout(controls)
 
         coeff = QHBoxLayout(); self.coefficients = []
         self.coeff_widgets = []
@@ -232,7 +238,7 @@ class MultivariateWindow(QMainWindow):
         self.pc_y = QSpinBox(); self.pc_y.setRange(1, 50); self.pc_y.setValue(2); self.pc_y.valueChanged.connect(self._update_scatter)
         coeff.addWidget(self.pc_x); coeff.addWidget(self.pc_y)
         coeff.addStretch(1)
-        root.addLayout(coeff)
+        control_rows.addLayout(coeff)
 
         self.profile = pg.PlotWidget(title="Cluster mean spectra"); self.profile.addLegend()
         self.profile.setLabel("bottom", "Energy", units="eV"); root.addWidget(self.profile, 2)
@@ -258,6 +264,19 @@ class MultivariateWindow(QMainWindow):
         self.mcr_check.setToolTip("Alternating least-squares fitting of spectra and concentration maps to OD.")
         self._method_changed(self.method.currentText())
 
+    def freeze(self):
+        """Keep the finished result for comparison after another scan was opened:
+        the plots stay, but nothing here can change or reach the new scan."""
+        if self.frozen:
+            return
+        self.frozen = True
+        disconnect_all(self.resultReady)
+        self.stop_analysis()
+        self.settings.reject()
+        self.controls.setEnabled(False)
+        self.setWindowTitle(self.windowTitle() + " (display only)")
+        self.banner.announce(self.scan_name)
+
     # ----- method / view switching ----- #
     def _is_cluster(self):
         return self.method.currentText() == CLUSTER_METHOD
@@ -280,7 +299,7 @@ class MultivariateWindow(QMainWindow):
 
     # ----- run ----- #
     def run_analysis(self):
-        if self.thread is not None:
+        if self.thread is not None or self.frozen:
             return
         self._set_running(True)
         self.progress.setValue(0)

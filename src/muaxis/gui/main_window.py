@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 import os
 import re
+import threading
 
 import numpy as np
 import pyqtgraph as pg
@@ -16,7 +17,7 @@ import pyqtgraph as pg
 # region.  Select ``row-major`` once, before any ImageItem is created, so that
 # screen X = column and screen Y = row throughout the app.
 pg.setConfigOption("imageAxisOrder", "row-major")
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QComboBox,
     QSlider,
@@ -49,6 +51,8 @@ from .registration_window import RegistrationWindow
 from .premap_window import PreMapWindow
 from .segmentation_window import SegmentationWindow
 from .clear_dialog import ClearDialog, group_origin, made_unregistered
+from .display_only import disconnect_all
+from .energy_drag import EnergyDragViewBox
 from .fitting_window import FittingWindow
 from ..palettes import MAP_PALETTES, PEAK_ENERGY, default_display, fixed_levels, peak_energy_stops
 from .multivariate_window import MultivariateWindow
@@ -135,6 +139,47 @@ ROI_COLORS = ("#42d77d", "#ff8a65", "#64b5f6", "#ce93d8", "#ffd54f", "#4dd0e1")
 SESSION_ANALYSIS_KEYS = ("od", "registration", "premap", "premap_display", "segmentation", "fitting")
 
 
+class _LoadCancelled(Exception):
+    """Stops reading a scan that is no longer wanted."""
+
+
+class _ScanLoader(QObject):
+    """Reads one scan in a background thread so that the window stays usable."""
+
+    progressed = Signal(object, int, int)       # loader, images read, total
+    finished = Signal(object, object, str)      # loader, scan or None, error message
+
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self.path = path
+        self.cancelled = False
+
+    def start(self) -> None:
+        # A daemon thread cannot keep the program open if a drive stops answering.
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        scan, error = None, ""
+        try:
+            scan = read_stxm_scan(self.path, progress=self._report)
+        except _LoadCancelled:
+            pass
+        except Exception as exc:                # shown to the user by the window
+            error = str(exc) or type(exc).__name__
+        try:
+            self.finished.emit(self, scan, error)
+        except RuntimeError:                    # the window was closed meanwhile
+            pass
+
+    def _report(self, done: int, total: int) -> None:
+        if self.cancelled:
+            raise _LoadCancelled
+        try:
+            self.progressed.emit(self, done, total)
+        except RuntimeError:
+            raise _LoadCancelled from None
+
+
 class MainWindow(QMainWindow):
     """Dataset and display hub.
 
@@ -149,6 +194,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.scan: ScanStack | None = None
         self._current_frame = 0
+        self._loader: _ScanLoader | None = None         # the scan being read now
+        self._loaders: set[_ScanLoader] = set()         # including cancelled ones still stopping
         self._image_windows: list[ImageWindow] = []
         self._od_windows: list[ODWindow] = []
         self._registration_windows: list[RegistrationWindow] = []
@@ -168,6 +215,9 @@ class MainWindow(QMainWindow):
         self._segmentation_result: object | None = None
         self._segmentation_config: dict | None = None
         self._fitting_windows: list[FittingWindow] = []
+        # PTEE and PCA windows of scans opened before, kept for comparison.
+        self._frozen_windows: list[FittingWindow | MultivariateWindow] = []
+        self._retired_windows: list[QMainWindow] = []   # closed, but still calculating
         self._multivariate_windows: list[MultivariateWindow] = []
         self._report_windows: list[ReportWindow] = []
         self._fitting_result: object | None = None
@@ -192,6 +242,12 @@ class MainWindow(QMainWindow):
         self._session_path: Path | None = None
         self._restoring_session = False
         self._closing = False
+        # Saving takes much longer than drawing a frame, so it waits until the
+        # energy cursor has stopped moving.
+        self._frame_save_timer = QTimer(self)
+        self._frame_save_timer.setSingleShot(True)
+        self._frame_save_timer.setInterval(400)
+        self._frame_save_timer.timeout.connect(self._persist_scan_session)
 
         self.setWindowTitle("muNEXAFS — STXM-NEXAFS")
         self.resize(1440, 900)
@@ -296,9 +352,25 @@ class MainWindow(QMainWindow):
         self.image_view.ui.roiBtn.hide()
         self.image_view.ui.menuBtn.hide()
         self.image_view.setMinimumSize(600, 450)
+        # Shown only while a scan is being read; the previous image stays
+        # visible (and usable) underneath until the new one is ready.
+        self.load_progress = QProgressBar()
+        self.load_progress.setTextVisible(True)
+        self.load_progress.setMinimumHeight(22)
+        self.load_label = QLabel()
+        self.load_label.setStyleSheet("font-weight: bold;")
+        self.load_panel = QWidget()
+        load_row = QHBoxLayout(self.load_panel)
+        load_row.setContentsMargins(0, 0, 0, 0)
+        load_row.addWidget(self.load_label)
+        load_row.addWidget(self.load_progress, stretch=1)
+        self.load_panel.hide()
+        layout.addWidget(self.load_panel)
         layout.addWidget(self.image_view, stretch=3)
 
-        self.spectrum_plot = pg.PlotWidget(title="Select spectrum ROI")
+        energy_view = EnergyDragViewBox()
+        energy_view.energyPicked.connect(self._pick_energy)
+        self.spectrum_plot = pg.PlotWidget(title="Select spectrum ROI", viewBox=energy_view)
         self.spectrum_plot.getPlotItem().setMouseEnabled(x=False, y=False)
         self.spectrum_plot.setLabel("bottom", "Energy", units="eV")
         self.spectrum_plot.setLabel("left", "Transmission", units="counts")
@@ -335,10 +407,8 @@ class MainWindow(QMainWindow):
             pen=pg.mkPen("#9e9e9e", width=2, style=Qt.PenStyle.DashLine), name="Whole-image mean"
         )
         self.whole_image_curve.setVisible(False)
-        # Clicking on the spectrum plot moves the energy cursor (the vertical
-        # bar) to that energy, selecting the frame.  Dragging the bar itself
-        # still moves it (the line is movable); this replaces the frame slider.
-        self.spectrum_plot.scene().sigMouseClicked.connect(self._spectrum_mouse_clicked)
+        # Clicking or dragging anywhere on the spectrum moves the energy cursor
+        # (the vertical bar) there, selecting the frame (see ``energy_view``).
         layout.addWidget(self.spectrum_plot, stretch=1)
         self.setCentralWidget(central)
         self.image_view.ui.histogram.region.sigRegionChanged.connect(self._map_levels_changed)
@@ -438,6 +508,7 @@ class MainWindow(QMainWindow):
         self.frame_edit.returnPressed.connect(self._frame_edit_entered)
         self.layer_list.currentRowChanged.connect(self._layer_changed)
         self.recent_list.itemClicked.connect(self._recent_item_activated)
+        self.recent_list.currentItemChanged.connect(self._recent_item_changed)
 
     def open_scan_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -447,17 +518,70 @@ class MainWindow(QMainWindow):
             "STXM header (*.hdr);;All files (*)",
         )
         if path:
-            self.load_scan(Path(path))
+            self.start_loading(Path(path))
+
+    def start_loading(self, path: Path) -> None:
+        """Read a scan in the background, then show it.  The latest request wins."""
+        if self._loader is not None:
+            if self._loader.path == path:
+                return
+            self._loader.cancelled = True
+        loader = _ScanLoader(path)
+        self._loader = loader
+        self._loaders.add(loader)
+        loader.progressed.connect(self._load_progressed, Qt.ConnectionType.QueuedConnection)
+        loader.finished.connect(self._load_finished, Qt.ConnectionType.QueuedConnection)
+        self.load_label.setText(f"Loading {path.name}…")
+        self.load_progress.setRange(0, 0)       # busy until the number of images is known
+        self.load_panel.show()
+        self.status_label.setText(f"Loading: {path.name}")
+        loader.start()
+
+    def _load_progressed(self, loader: _ScanLoader, done: int, total: int) -> None:
+        if loader is not self._loader:
+            return
+        self.load_progress.setRange(0, total)
+        self.load_progress.setFormat("%v / %m images")
+        self.load_progress.setValue(done)
+
+    def _load_finished(self, loader: _ScanLoader, scan: ScanStack | None, error: str) -> None:
+        self._loaders.discard(loader)
+        if loader is not self._loader or self._closing:
+            return                              # replaced by a later choice
+        self._loader = None
+        if scan is None:
+            self.load_panel.hide()
+            self._load_failed(loader.path, error)
+            return
+        self.load_label.setText(f"Restoring saved results of {loader.path.name}…")
+        self.load_panel.repaint()               # the next step runs in this thread
+        try:
+            self._apply_scan(loader.path, scan)
+        finally:
+            self.load_panel.hide()
+
+    def _load_failed(self, path: Path, error: str) -> None:
+        self.status_label.setText("Load failed")
+        self._select_recent_scan()
+        QMessageBox.critical(self, "Cannot open STXM scan", f"{path}\n\n{error}")
 
     def load_scan(self, path: Path) -> None:
+        """Read a scan and show it before returning (see ``start_loading``)."""
+        if self._loader is not None:
+            self._loader.cancelled = True
+            self._loader = None
+            self.load_panel.hide()
         try:
             scan = read_stxm_scan(path)
         except (OSError, StxmFormatError, ValueError) as exc:
-            QMessageBox.critical(self, "Cannot open STXM scan", str(exc))
-            self.status_label.setText("Load failed")
+            self._load_failed(path, str(exc))
             return
+        self._apply_scan(path, scan)
 
-        self.scan = scan
+    def _apply_scan(self, path: Path, scan: ScanStack) -> None:
+        if self._frame_save_timer.isActive():
+            self._frame_save_timer.stop()
+            self._persist_scan_session()        # belongs to the scan shown until now
         # Suppress session writes for the whole load.  Configuring the
         # normalization widgets below emits value-changed signals that reach
         # ``_persist_scan_session``; if that runs before the guard is set it
@@ -466,11 +590,74 @@ class MainWindow(QMainWindow):
         # destroying the saved active layer (and cross-contaminating scans)
         # before ``_restore_scan_session`` has even read it.
         self._restoring_session = True
+        try:
+            self._show_scan(path, scan)
+        finally:
+            # Left set, this flag would silently stop all further saving.
+            self._restoring_session = False
+
+    def _leave_scan_windows(self) -> None:
+        """Before another scan is shown: keep finished PTEE and PCA windows for
+        comparison, display only, and close the other analysis windows.
+
+        Every window is cut off first, so that nothing calculated from the
+        previous scan can be stored in the next one.
+        """
+        for viewer in self._multivariate_windows[:]:
+            try:
+                if viewer.result is None:       # nothing to compare
+                    disconnect_all(viewer.resultReady)
+                    viewer.close()              # removes itself, after stopping a calculation
+                    continue
+            except RuntimeError:                # already deleted by Qt
+                pass
+            self._multivariate_windows.remove(viewer)
+            self._freeze_window(viewer)
+        for viewer in self._fitting_windows:
+            self._freeze_window(viewer)
+        self._fitting_windows.clear()
+        for windows in (self._od_windows, self._registration_windows, self._premap_windows, self._segmentation_windows):
+            for viewer in windows:
+                self._retire_window(viewer)
+            windows.clear()
+        self._rebuild_window_menu()
+
+    def _freeze_window(self, viewer: FittingWindow | MultivariateWindow) -> None:
+        shown = self._is_shown(viewer)
+        try:
+            viewer.freeze()
+        except RuntimeError:                    # already deleted by Qt
+            return
+        if shown:
+            self._frozen_windows.append(viewer)
+
+    def _retire_window(self, viewer: QMainWindow) -> None:
+        """Close a window without letting it store anything any more."""
+        try:
+            disconnect_all(viewer.destroyed, *(getattr(viewer, name) for name in
+                           ("resultReady", "mapsReady", "odComputed", "roiChanged") if hasattr(viewer, name)))
+            viewer.close()
+        except RuntimeError:                    # already deleted by Qt
+            return
+        thread = getattr(viewer, "_thread", None)
+        try:
+            running = thread is not None and thread.isRunning()
+        except RuntimeError:                    # finished and deleted
+            running = False
+        if running:                             # Qt aborts if a running thread is deleted
+            self._retired_windows.append(viewer)
+            thread.finished.connect(lambda: self._retired_windows.remove(viewer))
+
+    def _show_scan(self, path: Path, scan: ScanStack) -> None:
+        self._leave_scan_windows()
+        self.scan = scan
+        # Drop the previous scan's stacks before anything is drawn: they may
+        # have a different number of energies or pixels than this scan.
+        self._current_frame = 0
+        self._reset_analysis_state()
         self._configure_normalization(scan.energies_eV)
         self._update_summary()
         self._session_path = None
-        self._reset_analysis_state()
-        self._current_frame = 0
         self.frame_total_label.setText(f"/ {len(scan.frame_paths)}")
         self.frame_edit.setEnabled(True)
         self.layer_list.setEnabled(True)
@@ -487,7 +674,11 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Loaded: {path.name}")
         self._add_recent_scan(path)
         self.scanLoaded.emit(scan)
-        self._restore_scan_session(path)
+        restore_error = ""
+        try:
+            self._restore_scan_session(path)
+        except Exception as exc:                # still show the measured images
+            restore_error = str(exc) or type(exc).__name__
         # Session restoration may recreate OD after the initial action setup;
         # refresh dependent Process menu items once restoration is complete.
         self.segmentation_action.setEnabled(self._od_result is not None)
@@ -499,7 +690,9 @@ class MainWindow(QMainWindow):
         # any later restore step raised an exception.  Subsequent user
         # actions and closeEvent persist the fully restored state.
         self._show_frame(self._current_frame)
-        self._restoring_session = False
+        if restore_error:
+            QMessageBox.warning(self, "Saved results not fully restored",
+                                f"{path.name} was opened, but part of its saved results could not be restored:\n\n{restore_error}")
 
     def _frame_count(self) -> int:
         return len(self.scan.frame_paths) if self.scan is not None else 0
@@ -508,8 +701,13 @@ class MainWindow(QMainWindow):
         if self.scan is None:
             return
         frame = int(np.clip(frame, 0, max(0, self._frame_count() - 1)))
-        self._show_frame(frame)
-        self._persist_scan_session()
+        if self.frame_edit.isEnabled():
+            self._show_frame(frame)
+        else:                                   # a map: the same for every energy, so keep its zoom
+            self._current_frame = frame
+            self._set_energy_line(frame)
+            self._update_frame_readout(frame)
+        self._frame_save_timer.start()
 
     def _frame_edit_entered(self) -> None:
         """Jump to the frame number typed in the frame box (1-based)."""
@@ -523,31 +721,15 @@ class MainWindow(QMainWindow):
             return
         self._select_frame(index)
 
-    def _spectrum_mouse_clicked(self, event: object) -> None:
-        """Move the energy cursor to the clicked energy (frame selection).
-
-        Only a single click jumps the bar; dragging the bar itself is handled by
-        the movable ``energy_line`` (as before), so there is no per-move-event
-        scrubbing to slow the plot down.
-        """
-        try:
-            scene_pos = event.scenePos()
-        except AttributeError:
+    def _pick_energy(self, energy: float) -> None:
+        """Move the energy cursor to a clicked or dragged-to energy (frame selection)."""
+        if self.scan is None or self.energy_line is None:
             return
-        self._move_energy_cursor_to_scene(scene_pos)
-
-    def _move_energy_cursor_to_scene(self, scene_pos: object) -> None:
-        if self.scan is None or self.energy_line is None or not self.frame_edit.isEnabled():
-            return
-        plot_item = self.spectrum_plot.getPlotItem()
-        if not plot_item.sceneBoundingRect().contains(scene_pos):
-            return
-        energy = float(plot_item.vb.mapSceneToView(scene_pos).x())
         lo, hi = float(np.min(self.scan.energies_eV)), float(np.max(self.scan.energies_eV))
-        energy = min(max(energy, lo), hi)
         # Setting the line value triggers ``_energy_line_changed``, which snaps
         # to the nearest frame and updates the image.
-        self.energy_line.setValue(energy)
+        self.energy_line.setValue(min(max(energy, lo), hi))
+        self._set_energy_line(self._current_frame)      # also snap within the same frame
 
     def _layer_changed(self, _row: int) -> None:
         self._show_frame(self._current_frame)
@@ -974,8 +1156,10 @@ class MainWindow(QMainWindow):
             self._remove_od_window(viewer)  # type: ignore[arg-type]
         elif kind == "premap":
             self._remove_premap_window(viewer)  # type: ignore[arg-type]
-        elif kind == "fitting" and viewer in self._fitting_windows:
-            self._fitting_windows.remove(viewer)  # type: ignore[arg-type]
+        elif kind == "fitting":
+            for windows in (self._fitting_windows, self._frozen_windows):
+                if viewer in windows:
+                    windows.remove(viewer)  # type: ignore[arg-type]
             self._rebuild_window_menu()
         self._persist_scan_session()
 
@@ -1174,7 +1358,7 @@ class MainWindow(QMainWindow):
         if isinstance(self._segmentation_config, dict):
             groups = self._segmentation_config.get("saved_groups", {}) or {}
         stack, input_source = self._analysis_input()
-        viewer = FittingWindow(self.scan.energies_eV, stack, groups, pre_edge_range=self._pre_edge_range(), input_source=input_source, channel_colors=self._load_channel_colors(), minimum_signal=self._minimum_signal(), image_path=self.scan.header.path.with_name(self.scan.header.path.stem + "_PTEE-R2.png"), previous=self._fitting_result)  # type: ignore[attr-defined]
+        viewer = FittingWindow(self.scan.energies_eV, stack, groups, pre_edge_range=self._pre_edge_range(), input_source=input_source, channel_colors=self._load_channel_colors(), minimum_signal=self._minimum_signal(), image_path=self.scan.header.path.with_name(self.scan.header.path.stem + "_PTEE-R2.png"), previous=self._fitting_result, scan_name=self._scan_name(), custom_colors=self._load_custom_colors())  # type: ignore[attr-defined]
         viewer.channelColorsChanged.connect(self._save_channel_colors)
         viewer.endmembersReady.connect(self._add_endmember_groups)
         viewer.endmembersCleared.connect(self._remove_endmember_groups)
@@ -1250,9 +1434,11 @@ class MainWindow(QMainWindow):
                 self._persist_scan_session(dropped=dropped)
         paths = {name for kind, name in keys if kind == "recent"}
         if paths:
+            self.recent_list.blockSignals(True)         # do not open the neighbouring scan
             for index in range(self.recent_list.count() - 1, -1, -1):
                 if self.recent_list.item(index).data(Qt.ItemDataRole.UserRole) in paths:
                     self.recent_list.takeItem(index)
+            self._select_recent_scan()
             self._save_recent_scans()
         self.statusBar().showMessage(f"Deleted {len(keys)} item{'' if len(keys) == 1 else 's'}")
 
@@ -1303,18 +1489,37 @@ class MainWindow(QMainWindow):
         """Last used PTEE map colours, shared by all scans so that figures of
         different samples match."""
         from ..processing.fitting import DEFAULT_CHANNEL_COLORS
+        return self._read_color_file()[0] or DEFAULT_CHANNEL_COLORS
+
+    def _load_custom_colors(self) -> tuple[str, ...] | None:
+        """Last PTEE colours that were not one of the presets."""
+        return self._read_color_file()[1]
+
+    def _read_color_file(self) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+        """(current, custom) colours; None where nothing valid is saved."""
+        from ..processing.fitting import CHANNEL_PALETTES
+
+        def valid(colors: object) -> tuple[str, ...] | None:
+            if isinstance(colors, list) and len(colors) == 4 and all(
+                    isinstance(c, str) and re.fullmatch(r"#[0-9a-f]{6}", c) for c in colors):
+                return tuple(colors)
+            return None
+
         try:
-            colors = json.loads(self._channel_color_path.read_text(encoding="utf-8"))
+            saved = json.loads(self._channel_color_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return DEFAULT_CHANNEL_COLORS
-        if isinstance(colors, list) and len(colors) == 4 and all(
-                isinstance(c, str) and re.fullmatch(r"#[0-9a-f]{6}", c) for c in colors):
-            return tuple(colors)
-        return DEFAULT_CHANNEL_COLORS
+            return None, None
+        if isinstance(saved, dict):
+            return valid(saved.get("current")), valid(saved.get("custom"))
+        current = valid(saved)                  # written before custom colours were kept
+        return current, None if current in CHANNEL_PALETTES.values() else current
 
     def _save_channel_colors(self, colors: object) -> None:
+        from ..processing.fitting import CHANNEL_PALETTES
+        current = tuple(colors)  # type: ignore[arg-type]
+        custom = self._load_custom_colors() if current in CHANNEL_PALETTES.values() else current
         try:
-            self._channel_color_path.write_text(json.dumps(list(colors)), encoding="utf-8")  # type: ignore[call-overload]
+            self._channel_color_path.write_text(json.dumps({"current": current, "custom": custom}), encoding="utf-8")
         except OSError:
             pass
 
@@ -1335,11 +1540,23 @@ class MainWindow(QMainWindow):
         if self.scan is None:
             return
         stack, input_source = self._analysis_input()
-        viewer = MultivariateWindow(self.scan.energies_eV, stack, input_source=input_source)
+        viewer = MultivariateWindow(self.scan.energies_eV, stack, input_source=input_source, scan_name=self._scan_name())
         self._multivariate_windows.append(viewer)
         viewer.resultReady.connect(self._set_multivariate_result)
-        viewer.destroyed.connect(lambda: self._multivariate_windows.remove(viewer) if viewer in self._multivariate_windows else None)
+        viewer.destroyed.connect(lambda: self._multivariate_window_closed(viewer))
         viewer.show()
+        self._rebuild_window_menu()
+
+    def _scan_name(self) -> str:
+        """File and measurement name of the open scan, for window titles."""
+        return " — ".join(filter(None, (self.scan.header.path.stem, self.measurement_name_edit.text().strip())))  # type: ignore[union-attr]
+
+    def _multivariate_window_closed(self, viewer: MultivariateWindow) -> None:
+        for windows in (self._multivariate_windows, self._frozen_windows):
+            if viewer in windows:
+                windows.remove(viewer)
+        if not self._closing:
+            self._rebuild_window_menu()
 
     def _report_payload(self) -> dict:
         from ..report_data import build_report_payload
@@ -1517,11 +1734,12 @@ class MainWindow(QMainWindow):
         self._fitting_result = None
         self._fitting_config = None
         self._multivariate_result = None
+        # Changing the layer list redraws the spectra, so forget the ROIs first.
+        self._spectrum_rois.clear()
+        self._spectrum_curves.clear()
         self.layer_list.clear()
         self.layer_list.addItem("Transmission (raw)")
         self.layer_list.setCurrentRow(0)
-        self._spectrum_rois.clear()
-        self._spectrum_curves.clear()
         self.clear_roi_action.setEnabled(False)
 
     def _read_session_index(self) -> dict[str, dict]:
@@ -1539,11 +1757,13 @@ class MainWindow(QMainWindow):
         already safely written the session.
         """
         self._closing = True
+        for loader in self._loaders:
+            loader.cancelled = True
         try:
             self._persist_scan_session()
         except Exception:
             pass
-        for windows in (self._image_windows, self._od_windows, self._registration_windows, self._premap_windows, self._segmentation_windows, self._fitting_windows, self._multivariate_windows, self._report_windows):
+        for windows in (self._image_windows, self._od_windows, self._registration_windows, self._premap_windows, self._segmentation_windows, self._fitting_windows, self._frozen_windows, self._multivariate_windows, self._report_windows):
             for viewer in list(windows):
                 try:
                     viewer.close()
@@ -1812,6 +2032,11 @@ class MainWindow(QMainWindow):
             for index, viewer in enumerate(shown, 1):
                 action = self.window_menu.addAction(f"{name} {index}" if len(shown) > 1 else name)
                 action.triggered.connect(lambda _=False, v=viewer: self._bring_to_front(v))
+        for viewer in self._frozen_windows:
+            if self._is_shown(viewer):
+                kind = "PTEE-R2" if isinstance(viewer, FittingWindow) else "PCA + clustering"
+                action = self.window_menu.addAction(f"{kind}: {viewer.scan_name} (display only)")
+                action.triggered.connect(lambda _=False, v=viewer: self._bring_to_front(v))
 
     @staticmethod
     def _is_shown(viewer: QWidget) -> bool:
@@ -1859,6 +2084,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Could not save recent scan list: {self._recent_path}")
 
     def _insert_recent_item(self, path: Path, saved_name: str | None = None) -> None:
+        self.recent_list.blockSignals(True)             # moves the current row
         for index in range(self.recent_list.count() - 1, -1, -1):
             item = self.recent_list.item(index)
             if item.data(Qt.ItemDataRole.UserRole) == str(path):
@@ -1881,6 +2107,7 @@ class MainWindow(QMainWindow):
         self._set_recent_item_text(item)
         while self.recent_list.count() > 20:
             self.recent_list.takeItem(self.recent_list.count() - 1)
+        self.recent_list.blockSignals(False)
 
     def _add_recent_scan(self, path: Path) -> None:
         self._insert_recent_item(path)
@@ -1888,12 +2115,22 @@ class MainWindow(QMainWindow):
         # Reapply the user-selected filename/name order, then restore the
         # current-item highlight to the scan that was opened.
         self._sort_recent_scans()
+        self._select_recent_scan(path)
+        self._save_recent_scans()
+
+    def _select_recent_scan(self, path: Path | None = None) -> None:
+        """Highlight ``path``, or the scan actually shown rather than the last one clicked."""
+        if path is None and self.scan is not None:
+            path = self.scan.header.path
+        shown = None if path is None else str(path)
+        self.recent_list.blockSignals(True)
+        self.recent_list.setCurrentItem(None)
         for index in range(self.recent_list.count()):
             item = self.recent_list.item(index)
-            if item.data(Qt.ItemDataRole.UserRole) == str(path):
+            if item.data(Qt.ItemDataRole.UserRole) == shown:
                 self.recent_list.setCurrentItem(item)
                 break
-        self._save_recent_scans()
+        self.recent_list.blockSignals(False)
 
     def _set_recent_item_text(self, item: object) -> None:
         path = Path(item.data(Qt.ItemDataRole.UserRole))  # type: ignore[attr-defined]
@@ -1901,6 +2138,9 @@ class MainWindow(QMainWindow):
         item.setText(f"{path.name} — {name}" if name else path.name)  # type: ignore[attr-defined]
 
     def _sort_recent_scans(self) -> None:
+        # Taking the items out moves the current row; that is not a user choice.
+        current = self.recent_list.currentItem()
+        self.recent_list.blockSignals(True)
         items = [self.recent_list.takeItem(0) for _ in range(self.recent_list.count())]
         mode = self.recent_sort_combo.currentIndex()
         by_name = mode in {2, 3}
@@ -1909,6 +2149,9 @@ class MainWindow(QMainWindow):
                    if by_name else Path(item.data(Qt.ItemDataRole.UserRole)).name.casefold(), reverse=reverse)
         for item in items:
             self.recent_list.addItem(item)
+        if current is not None:
+            self.recent_list.setCurrentItem(current)
+        self.recent_list.blockSignals(False)
 
     def _load_measurement_name(self, path: Path) -> None:
         try:
@@ -1934,10 +2177,19 @@ class MainWindow(QMainWindow):
 
     def _recent_item_activated(self, item: object) -> None:
         path = Path(item.data(Qt.ItemDataRole.UserRole))  # type: ignore[attr-defined]
-        if path.is_file():
-            self.load_scan(path)
-        else:
-            self.statusBar().showMessage(f"File not found: {path}")
+        if self.scan is not None and path == self.scan.header.path:
+            if self._loader is not None:        # back to the scan still on screen
+                self._loader.cancelled = True
+                self._loader = None
+                self.load_panel.hide()
+                self.status_label.setText(f"Loaded: {path.name}")
+            return
+        self.start_loading(path)
+
+    def _recent_item_changed(self, item: object, _previous: object) -> None:
+        """Follow the arrow keys as well as the mouse."""
+        if item is not None and self.recent_list.hasFocus():
+            self._recent_item_activated(item)
 
 
 def run_gui(initial_path: str | Path | None = None) -> int:

@@ -254,8 +254,9 @@ class WizardTests(unittest.TestCase):
 
     def test_od_overlay_changes_only_the_display(self):
         self._finish(); self.win.run_fit(); before = self.win.result.rgb_y.copy(); item = self.win.map.getImageItem()
-        self.assertFalse(self.win.od_background.isVisible()); self.assertEqual(item.opacity(), 1.0)
-        self.win.overlay_check.setChecked(True); self.win.opacity_slider.setValue(40)
+        self.assertTrue(self.win.overlay_check.isChecked()); self.assertTrue(self.win.od_background.isVisible())      # defaults
+        self.assertEqual(item.opacity(), 1.0); self.assertAlmostEqual(self.win.od_background.opacity(), 0.3)
+        self.win.opacity_slider.setValue(40)
         self.assertTrue(self.win.od_background.isVisible()); self.assertAlmostEqual(item.opacity(), 0.4)
         self.assertLess(self.win.od_background.zValue(), item.zValue())
         self.win.od_brightness_slider.setValue(30)
@@ -272,6 +273,7 @@ class WizardTests(unittest.TestCase):
         from pathlib import Path
         from PIL import Image
         self.assertFalse(self.win.save_png.isEnabled()); self._finish(); self.win.run_fit(); self.assertTrue(self.win.save_png.isEnabled())
+        self.win.overlay_check.setChecked(False)
         rgba = self.win.result.rgb_y.astype(float); alpha = rgba[..., 3:]
         with tempfile.TemporaryDirectory() as folder:
             self.win.image_path = Path(folder) / "scan_PTEE-R2.png"

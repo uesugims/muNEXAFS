@@ -12,6 +12,8 @@ from scipy.ndimage import gaussian_filter
 from ..processing.fitting import CHANNEL_PALETTES, DEFAULT_CHANNEL_COLORS, SpectralFitResult, compose_rgby, spectral_r2_map
 from ..report_data import channel_line_color
 from .clear_dialog import ClearDialog, group_origin, made_unregistered
+from .display_only import DisplayOnlyBanner, disconnect_all
+from .energy_drag import EnergyDragViewBox
 
 def resize_to_screen(window: QWidget, width: int, height: int) -> None:
     """Resize to the requested size, or less if the screen is smaller."""
@@ -31,6 +33,14 @@ def _blurred(data: np.ndarray, radius: float) -> np.ndarray:
     weight = gaussian_filter(finite.astype(float), sigma=(0, radius, radius))
     return np.divide(smooth, weight, out=np.full(data.shape, np.nan), where=finite)
 
+# Stands out as the first step, like a selected button.
+PRIMARY_BUTTON_STYLE = """
+QPushButton { background: #2f7de1; color: white; font-weight: bold; border: 1px solid #1f5fb0; border-radius: 5px; padding: 4px 10px; }
+QPushButton:hover { background: #4a90ea; }
+QPushButton:pressed { background: #1f5fb0; }
+QPushButton:disabled { background: #b8bcc4; border-color: #a5a9b1; color: #f2f2f2; }
+"""
+
 CLASSIFIERS = ("R2", "SAM", "LCF")  # in the order of the pull-down
 
 class FittingWindow(QMainWindow):
@@ -39,14 +49,16 @@ class FittingWindow(QMainWindow):
     endmembersCleared = Signal(object)  # [label, ...] deleted by the user
     channelColorsChanged = Signal(object)  # tuple of four "#rrggbb"
     colors = ("R", "G", "B", "Y")
-    def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD", channel_colors=DEFAULT_CHANNEL_COLORS, minimum_signal: float = 0.0, image_path: Path | None = None, previous: object | None = None) -> None:
+    def __init__(self, energies_eV: np.ndarray, od_stack: np.ndarray, profile_groups: dict, pre_edge_range: tuple[float, float] | None = None, *, input_source: str = "OD", channel_colors=DEFAULT_CHANNEL_COLORS, minimum_signal: float = 0.0, image_path: Path | None = None, previous: object | None = None, scan_name: str = "", custom_colors=None) -> None:
         super().__init__(); self.setMinimumSize(0, 0); self.setMinimumWidth(0); self.energies_eV, self.od_stack, self.groups = energies_eV, od_stack, profile_groups; self.pre_edge_range = pre_edge_range; self.result = None
-        self.setWindowTitle("muNEXAFS — Peak-Targeted Endmember Extraction (PTEE, + R2 RGBY)")
+        self.scan_name = scan_name; self.frozen = False
+        self.custom_colors = tuple(custom_colors) if custom_colors else None    # last colors outside the presets
+        self.setWindowTitle("muNEXAFS — " + (f"{scan_name} — " if scan_name else "") + "Peak-Targeted Endmember Extraction (PTEE, + R2 RGBY)")
         self.input_source = input_source; self.minimum_signal = minimum_signal
         self.image_path = Path(image_path) if image_path is not None else Path("PTEE-R2.png")  # suggested PNG file
-        root = QVBoxLayout(); self.labels=[]; self.profiles=[]; self.color_buttons=[]
+        root = QVBoxLayout(); self.banner=DisplayOnlyBanner(); root.addWidget(self.banner); self.labels=[]; self.profiles=[]; self.color_buttons=[]
         left = QVBoxLayout(); right = QVBoxLayout()
-        self.wizard=None; self.wizard_button=QPushButton("Endmember wizard…"); self.wizard_button.setToolTip("Extract the endmembers automatically from two target peaks."); self.wizard_button.clicked.connect(self.open_wizard); wizard_row=QHBoxLayout(); wizard_row.addWidget(self.wizard_button)
+        self.wizard=None; self.wizard_button=QPushButton("Endmember wizard…"); self.wizard_button.setToolTip("Extract the endmembers automatically from two target peaks."); self.wizard_button.setStyleSheet(PRIMARY_BUTTON_STYLE); self.wizard_button.clicked.connect(self.open_wizard); wizard_row=QHBoxLayout(); wizard_row.addWidget(self.wizard_button)
         self._kept_settings=None; self.clear_button=QPushButton("Clear endmembers…"); self.clear_button.setToolTip("Choose saved endmembers to delete from this scan."); self.clear_button.clicked.connect(self.clear_endmembers); wizard_row.addWidget(self.clear_button); right.addLayout(wizard_row)
         self.input_label=QLabel(); self.input_label.setWordWrap(True); self.input_label.setTextFormat(Qt.TextFormat.RichText)
         for color in self.colors:
@@ -61,9 +73,9 @@ class FittingWindow(QMainWindow):
         self.palette_combo=QComboBox(); self.palette_combo.addItems([*CHANNEL_PALETTES, "Custom"]); self.palette_combo.setToolTip("Color set for the R, G, B and Y channels.\nClick a channel's color button to choose any other color."); setting("Map colors", self.palette_combo)
         self._sync_palette_combo(); self.palette_combo.currentTextChanged.connect(self._palette_selected)
         # Display only: the map result, its saved copy and the report are unchanged.
-        self.overlay_check=QCheckBox("Show over OD image"); self.overlay_check.setToolTip("Show the map over the mean OD image of all energies (display only).\nPixels with low scores let more of the OD image through."); self.overlay_check.toggled.connect(self._update_overlay); settings.addWidget(self.overlay_check,settings.rowCount(),0,1,2)
-        self.opacity_slider=QSlider(Qt.Orientation.Horizontal); self.opacity_slider.setRange(0,100); self.opacity_slider.setValue(60); self.opacity_slider.valueChanged.connect(self._update_overlay); self.opacity_label=QLabel()
-        self.od_brightness_slider=QSlider(Qt.Orientation.Horizontal); self.od_brightness_slider.setRange(0,100); self.od_brightness_slider.setValue(50); self.od_brightness_slider.setToolTip("Brightness of the OD image behind the map (0% = black)."); self.od_brightness_slider.valueChanged.connect(self._update_overlay); self.od_brightness_label=QLabel()
+        self.overlay_check=QCheckBox("Show over OD image"); self.overlay_check.setChecked(True); self.overlay_check.setToolTip("Show the map over the mean OD image of all energies (display only).\nPixels with low scores let more of the OD image through."); self.overlay_check.toggled.connect(self._update_overlay); settings.addWidget(self.overlay_check,settings.rowCount(),0,1,2)
+        self.opacity_slider=QSlider(Qt.Orientation.Horizontal); self.opacity_slider.setRange(0,100); self.opacity_slider.setValue(100); self.opacity_slider.valueChanged.connect(self._update_overlay); self.opacity_label=QLabel()
+        self.od_brightness_slider=QSlider(Qt.Orientation.Horizontal); self.od_brightness_slider.setRange(0,100); self.od_brightness_slider.setValue(30); self.od_brightness_slider.setToolTip("Brightness of the OD image behind the map (0% = black)."); self.od_brightness_slider.valueChanged.connect(self._update_overlay); self.od_brightness_label=QLabel()
         overlay_grid=QGridLayout(); overlay_grid.setContentsMargins(0,0,0,0); overlay_grid.setColumnStretch(1,1)
         for row, (text, slider, value) in enumerate((("Map opacity", self.opacity_slider, self.opacity_label), ("OD brightness", self.od_brightness_slider, self.od_brightness_label))):
             value.setFixedWidth(value.fontMetrics().horizontalAdvance("100%")+2); overlay_grid.addWidget(QLabel(text),row,0); overlay_grid.addWidget(slider,row,1); overlay_grid.addWidget(value,row,2)
@@ -96,7 +108,9 @@ class FittingWindow(QMainWindow):
         self.blur_check=QCheckBox("Gaussian blur"); self.blur_check.setChecked(True); blur_row=QHBoxLayout(); blur_row.setContentsMargins(0,0,0,0); blur_row.addWidget(self.blur_check); blur_row.addWidget(QLabel("Radius")); self.blur_radius=QLineEdit("0.7"); self.blur_radius.setMaximumWidth(70); blur_row.addWidget(self.blur_radius); blur_row.addStretch(); settings.addLayout(blur_row,settings.rowCount(),0,1,2)
         self.run=QPushButton("Run"); self.run.clicked.connect(self.run_fit); self.save=QPushButton("Save map"); self.save.setEnabled(False); self.save.clicked.connect(self.save_map); right.addStretch(1)
         self.save_png=QPushButton("Save PNG as shown…"); self.save_png.setEnabled(False); self.save_png.setToolTip("Save the whole map as a PNG image, with the OD image behind it if it is shown.\nZooming in the view does not crop the image."); self.save_png.clicked.connect(self.save_shown_png)
-        self.plot=pg.PlotWidget(title="Reference profiles (RGBY)"); self.plot.setMinimumSize(0,0); self.plot.setLabel("bottom","Energy",units="eV"); self.plot.setLabel("left","OD")
+        self.energy_view=EnergyDragViewBox(); self.energy_view.energyPicked.connect(self._pick_energy)
+        self.energy_line=pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen("#ffeb3b", width=2), label="", labelOpts={"position": 0.94, "color": "#ffffff", "fill": (0, 0, 0, 190)}); self.energy_line.setVisible(False)
+        self.plot=pg.PlotWidget(title="Reference profiles (RGBY)", viewBox=self.energy_view); self.plot.setMinimumSize(0,0); self.plot.setLabel("bottom","Energy",units="eV"); self.plot.setLabel("left","OD")
         self.map=pg.ImageView(view=pg.PlotItem()); self.map.setMinimumSize(0,0); self.map.ui.roiBtn.hide(); self.map.ui.menuBtn.hide()
         self.od_background=pg.ImageItem(axisOrder="row-major"); self.od_background.setZValue(self.map.getImageItem().zValue()-1); self.od_background.setVisible(False); self.map.getView().addItem(self.od_background)
         self.view_splitter=QSplitter(Qt.Orientation.Vertical); self.view_splitter.addWidget(self.plot); self.view_splitter.addWidget(self.map); self.view_splitter.setSizes([280,420]); self.view_splitter.setStretchFactor(0,2); self.view_splitter.setStretchFactor(1,3); left.addWidget(self.input_label); left.addWidget(self.view_splitter,1); self.status=QLabel("Select references and Run"); left.addWidget(self.status)
@@ -108,13 +122,30 @@ class FittingWindow(QMainWindow):
         # Always wide enough for the controls (band row included), so only vertical scrolling is needed.
         right.setContentsMargins(0,0,6,0); band_row.setContentsMargins(0,0,0,0); self.controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.controls_scroll.setMinimumWidth(max(controls.minimumSizeHint().width(), self.norm_energy_label.sizeHint().width()+settings.horizontalSpacing()+self.norm_band_widget.minimumSizeHint().width()+6)+self.controls_scroll.verticalScrollBar().sizeHint().width())
-        side=QWidget(); side_layout=QVBoxLayout(side); side_layout.setContentsMargins(0,0,0,0); side_layout.addWidget(self.controls_scroll,1); side_layout.addWidget(self.run); side_layout.addWidget(self.save); side_layout.addWidget(self.save_png)
+        side=QWidget(); self.side=side; side_layout=QVBoxLayout(side); side_layout.setContentsMargins(0,0,0,0); side_layout.addWidget(self.controls_scroll,1); side_layout.addWidget(self.run); side_layout.addWidget(self.save); side_layout.addWidget(self.save_png)
         views=QWidget(); left.setContentsMargins(0,0,0,0); views.setLayout(left)
-        self.body_splitter=QSplitter(Qt.Orientation.Horizontal); self.body_splitter.addWidget(views); self.body_splitter.addWidget(side); self.body_splitter.setStretchFactor(0,1); self.body_splitter.setStretchFactor(1,0); self.body_splitter.setSizes([740,360]); self.body_splitter.setCollapsible(1,False); root.addWidget(self.body_splitter)
+        self.body_splitter=QSplitter(Qt.Orientation.Horizontal); self.body_splitter.addWidget(views); self.body_splitter.addWidget(side); self.body_splitter.setStretchFactor(0,1); self.body_splitter.setStretchFactor(1,0); self.body_splitter.setSizes([740,360]); self.body_splitter.setCollapsible(1,False); root.addWidget(self.body_splitter,1)
         central=QWidget(); central.setMinimumSize(0,0); central.setLayout(root); self.setCentralWidget(central); resize_to_screen(self, 1100, 760)
         self._update_overlay()
         for i in range(4): self._profiles_changed(i)
         if previous is not None: self.restore_result(previous)
+    def freeze(self):
+        """Keep the window for comparison after another scan was opened: the plots stay
+        (and can be zoomed), but nothing here can change or reach the new scan."""
+        if self.frozen:
+            return
+        self.frozen = True
+        disconnect_all(self.resultReady, self.endmembersReady, self.endmembersCleared, self.channelColorsChanged)
+        if self.wizard is not None:
+            self.wizard.close()
+        self.side.setEnabled(False)
+        self.setWindowTitle(self.windowTitle() + " (display only)")
+        self.banner.announce(self.scan_name)
+    def _pick_energy(self, energy):
+        """Move the vertical line to the measured energy nearest to the pointer."""
+        energies = np.asarray(self.energies_eV, float); energy = float(energies[np.argmin(np.abs(energies - energy))])
+        self.energy_line.setVisible(True)              # first: a hidden label ignores new text
+        self.energy_line.setValue(energy); self.energy_line.label.setFormat(f"{energy:.6g} eV")
     def restore_result(self, result):
         """Show a saved map and set every control to the conditions it was made with."""
         p = getattr(result, "analysis_parameters", None) or {}
@@ -246,11 +277,13 @@ class FittingWindow(QMainWindow):
     def _sync_palette_combo(self):
         colors = self.channel_colors()
         name = next((n for n, c in CHANNEL_PALETTES.items() if c == colors), "Custom")
+        if name == "Custom": self.custom_colors = colors
         blocked = self.palette_combo.blockSignals(True); self.palette_combo.setCurrentText(name); self.palette_combo.blockSignals(blocked)
     def _palette_selected(self, name):
-        if name not in CHANNEL_PALETTES:
-            return
-        for button, color in zip(self.color_buttons, CHANNEL_PALETTES[name]):
+        colors = CHANNEL_PALETTES.get(name, self.custom_colors)
+        if colors is None:
+            self._sync_palette_combo(); self.status.setText("No custom colors yet: click a channel's color button to choose one"); return
+        for button, color in zip(self.color_buttons, colors):
             blocked = button.blockSignals(True); button.setColor(color); button.blockSignals(blocked)
         self._colors_changed()
     def _colors_changed(self, *_):
@@ -343,7 +376,7 @@ class FittingWindow(QMainWindow):
             return data, refs, "None"
         return data, refs, "None"
     def _plot_refs(self):
-        self.plot.clear(); refs=self._display_refs(); colors=[channel_line_color(i, c) for i, c in enumerate(self.channel_colors())]
+        self.plot.clear(); self.plot.addItem(self.energy_line, ignoreBounds=True); refs=self._display_refs(); colors=[channel_line_color(i, c) for i, c in enumerate(self.channel_colors())]
         for i,row in enumerate(refs):
             if np.isfinite(row).any():
                 self.plot.plot(self.energies_eV,row,pen=pg.mkPen(colors[i],width=2),name=self.colors[i])
