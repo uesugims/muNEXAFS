@@ -9,7 +9,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel,
                                QPushButton, QSpinBox, QVBoxLayout, QWidget, QWizard, QWizardPage)
 
-from ..processing.endmembers import (CLUSTER_RULES, NORMALIZATIONS, Endmember, ExtractionSettings,
+from ..processing.endmembers import (NoClusterError, CLUSTER_RULES, NORMALIZATIONS, Endmember, ExtractionSettings,
                                      endmember_group, extract_matrix, extract_primary, extract_secondary,
                                      normalize_spectrum)
 from ..palettes import PEAK_ENERGY_LEVELS, peak_energy_stops
@@ -153,6 +153,7 @@ class _ExtractionPage(QWizardPage):
         super().__init__()
         self.owner, self.extract, self.color = wizard, extract, color
         self.member: Endmember | None = None
+        self.none_found: NoClusterError | None = None    # nothing at this peak: the wizard goes on without it
         self.setTitle(title); self.setSubTitle(subtitle)
         root = QVBoxLayout(self); controls = QHBoxLayout()
         self.tolerance = _energy_box(defaults.primary_tolerance_eV, 0.05) if tolerance else None
@@ -199,7 +200,7 @@ class _ExtractionPage(QWizardPage):
         self.recalculate()
 
     def isComplete(self) -> bool:
-        return self.member is not None
+        return self.member is not None or self.none_found is not None
 
     def _step(self, change: int) -> None:
         self.rank += change; self.recalculate()
@@ -212,7 +213,7 @@ class _ExtractionPage(QWizardPage):
     def recalculate(self, *_: object) -> None:
         for plot in (self.histogram, self.spectra):
             plot.clear()
-        self.image.clear(); self.overlay.clear(); self.member = None
+        self.image.clear(); self.overlay.clear(); self.member = self.none_found = None
         settings = self.owner.settings()
         key = self.ranking_key(settings)
         if key != self._ranking_key:
@@ -220,6 +221,9 @@ class _ExtractionPage(QWizardPage):
         settings = replace(settings, **{("primary_rank" if self.tolerance is not None else "secondary_rank"): self.rank})
         try:
             self.member = self.extract(self.owner.od, self.owner.energies, settings)
+        except NoClusterError as error:
+            self.none_found = error
+            self.status.setText(f"<b>{error}</b><br>Next continues without an endmember for this peak; its channel becomes None.")
         except ValueError as error:
             self.status.setText(f"<b>{error}</b>")
         else:
@@ -289,7 +293,7 @@ class _ExtractionPage(QWizardPage):
 class _ReviewPage(QWizardPage):
     def __init__(self, wizard: "EndmemberWizard") -> None:
         super().__init__()
-        self.owner = wizard; self.members: list[Endmember] = []
+        self.owner = wizard; self.members: list[tuple[str, Endmember]] = []    # (channel, endmember)
         self.setTitle("Review the endmembers")
         self.setSubTitle("Finish registers these endmembers and assigns them to the Y, R and B channels.")
         root = QVBoxLayout(self); self.plot = pg.PlotWidget(); self.plot.addLegend()
@@ -302,22 +306,30 @@ class _ReviewPage(QWizardPage):
     def initializePage(self) -> None:
         self.plot.clear(); self.members = []
         settings, lines = self.owner.settings(), []
-        members = [self.owner.primary_page.member, self.owner.secondary_page.member]
-        if None in members:
+        pages = (("Y", self.owner.primary_page, settings.primary_eV), ("R", self.owner.secondary_page, settings.secondary_eV))
+        members = [(channel, page.member) for channel, page, _ in pages if page.member is not None]
+        absent = [(channel, target) for channel, page, target in pages if page.none_found is not None]
+        if not members or len(members) + len(absent) < len(pages):
             self.status.setText("<b>An endmember is missing. Go back and change its settings.</b>")
             self.completeChanged.emit(); return
         try:
             if self.owner.settings_page.matrix_check.isChecked():
-                members.append(extract_matrix(self.owner.od, self.owner.energies, settings, members))
+                left_out = [page.none_found.excluded for _, page, _ in pages if page.none_found is not None]
+                members.append(("B", extract_matrix(self.owner.od, self.owner.energies, settings, [m for _, m in members], left_out)))
         except ValueError as error:
             self.status.setText(f"<b>{error}</b><br>Go back to change the limit or turn off the matrix.")
         else:
-            self.members = members
-            for member, color, channel in zip(members, (PRIMARY_COLOR, SECONDARY_COLOR, MATRIX_COLOR), "YRB"):
+            if absent:           # recorded with every endmember of this run
+                members = [(channel, replace(m, parameters={**m.parameters, "peaks_without_endmember_eV": [float(t) for _, t in absent]}))
+                           for channel, m in members]
+            self.members = members; colors = {"Y": PRIMARY_COLOR, "R": SECONDARY_COLOR, "B": MATRIX_COLOR}
+            for channel, member in members:
+                color = colors[channel]
                 self.plot.plot(self.owner.energies, normalize_spectrum(member.spectrum, self.owner.energies, settings),
                                pen=pg.mkPen(color, width=2), name=member.name)
                 lines.append(f"{channel}: {member.name} — mean of {int(member.region.sum())} pixels")
-            shared = int((members[0].region & members[1].region).sum())
+            lines += [f"{channel}: None — no cluster was found at {target:g} eV" for channel, target in absent]
+            shared = 0 if absent else int((members[0][1].region & members[1][1].region).sum())
             if shared:
                 lines.append(f"<b>Warning: the first two endmembers share {shared} pixels, so they may be the same phase.</b>")
             self.status.setText("<br>".join(lines))
@@ -394,7 +406,7 @@ class EndmemberWizard(QWizard):
 
     def accept(self) -> None:
         entries = []
-        for channel, member in zip("YRB", self.review_page.members):
+        for channel, member in self.review_page.members:
             group = endmember_group(member); group["analysis_parameters"]["input_source"] = self.input_source
             entries.append((channel, member.name, group))
         self.endmembersReady.emit(entries, self.settings())

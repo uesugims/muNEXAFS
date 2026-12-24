@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 from muaxis.gui.fitting_window import FittingWindow
 from muaxis.gui.main_window import MainWindow
-from muaxis.processing.endmembers import (CLUSTER_RULES, NORMALIZATIONS, ExtractionSettings, extract_matrix,
+from muaxis.processing.endmembers import (NoClusterError, CLUSTER_RULES, NORMALIZATIONS, ExtractionSettings, extract_matrix,
                                           extract_primary, extract_secondary, histogram_threshold,
                                           normalize_spectrum)
 
@@ -230,11 +230,38 @@ class WizardTests(unittest.TestCase):
 
     def test_a_failed_step_blocks_next(self):
         self.win.open_wizard(); wizard = self.win.wizard
-        wizard.settings_page.primary.setValue(283.0); wizard.next(); wizard.next()
+        wizard.settings_page.primary.setValue(310.0); wizard.next(); wizard.next()
         self.assertFalse(wizard.primary_page.isComplete())
-        self.assertIn("no cluster", wizard.primary_page.status.text())
+        self.assertIn("outside the measured range", wizard.primary_page.status.text())
         wizard.next(); wizard.next()                                               # even if forced past the disabled button
         self.assertFalse(wizard.review_page.isComplete()); self.assertIn("missing", wizard.review_page.status.text())
+
+    def test_a_peak_without_cluster_is_skipped(self):
+        self._finish(); self.assertNotEqual(self.win.labels[3].currentText(), "None")       # Y is in use
+        for primary, secondary, channels in ((True, False, "RB"), (False, True, "YB")):
+            self.win.open_wizard(); wizard = self.win.wizard; wizard.restart(); wizard.next(); wizard.next()
+            page = wizard.primary_page; page.min_area.setValue(500 if primary else 10)
+            self.assertTrue(page.isComplete()); self.assertEqual("becomes None" in page.status.text(), primary)
+            wizard.next(); wizard.secondary_page.min_area.setValue(500 if secondary else 10); wizard.next()
+            review = wizard.review_page; self.assertTrue(review.isComplete()); self.assertIn("None — no cluster", review.status.text())
+            self.assertEqual([c for c, _ in review.members], list(channels)); wizard.accept()
+            used = {c: combo.currentText() for c, combo in zip("RGBY", self.win.labels)}
+            self.assertEqual({c for c, name in used.items() if name != "None"}, set(channels))
+            self.assertEqual(self.win.groups[used["B"]]["analysis_parameters"]["peaks_without_endmember_eV"], [288.6 if primary else 285.0])
+            self.win.run_fit(); self.assertIsNotNone(self.win.result)
+        # Nothing at either peak: there is nothing to register.
+        self.win.open_wizard(); wizard = self.win.wizard; wizard.restart(); wizard.next(); wizard.next()
+        wizard.primary_page.min_area.setValue(500); wizard.next(); wizard.secondary_page.min_area.setValue(500); wizard.next()
+        self.assertFalse(wizard.review_page.isComplete())
+
+    def test_clusters_left_out_are_not_matrix_even_without_an_endmember(self):
+        s = replace(SETTINGS, secondary_max_area=20, matrix_min_eV=280.0)
+        first = extract_primary(self.od, self.e, s)
+        with self.assertRaises(NoClusterError) as caught:
+            extract_secondary(self.od, self.e, s)
+        excluded = caught.exception.excluded; self.assertEqual(int(excluded.sum()), 36)
+        self.assertTrue((extract_matrix(self.od, self.e, s, [first]).region & excluded).any())
+        self.assertFalse((extract_matrix(self.od, self.e, s, [first], [excluded]).region & excluded).any())
 
     def test_sample_area_page(self):
         self.win.open_wizard(); wizard = self.win.wizard; page = wizard.area_page
@@ -371,9 +398,9 @@ class WizardTests(unittest.TestCase):
         page = wizard.primary_page
         self.assertIsNone(wizard.settings().primary_max_area)
         page.max_area.setValue(35)
-        self.assertFalse(page.isComplete()); self.assertIn("Raise the maximum", page.status.text())
+        self.assertIsNone(page.member); self.assertIn("Raise the maximum", page.status.text())
         page.max_area.setValue(36)
-        self.assertTrue(page.isComplete()); self.assertEqual(wizard.settings().primary_max_area, 36)
+        self.assertIsNotNone(page.member); self.assertEqual(wizard.settings().primary_max_area, 36)
 
     def test_peak_map_minimum_signal_is_kept_in_the_main_window(self):
         from types import SimpleNamespace

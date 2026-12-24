@@ -38,6 +38,14 @@ NORMALIZATIONS = ("Min–max", "Subtract pre-edge", "Subtract pre-edge + Absolut
 CLUSTER_RULES = ("Highest normalized OD at the target peak", "Mean of all clusters")
 
 
+class NoClusterError(ValueError):
+    """No cluster at a target peak meets the size and position limits.  ``excluded``
+    marks the clusters that were found but left out; they are not matrix either."""
+
+    def __init__(self, message: str, excluded: NDArray[np.bool_]) -> None:
+        super().__init__(message); self.excluded = excluded
+
+
 @dataclass(frozen=True)
 class ExtractionSettings:
     pre_edge_range: tuple[float, float]
@@ -149,16 +157,16 @@ def _touches_area_edge(labels, s: ExtractionSettings) -> NDArray[np.bool_]:
 
 def _select(od, energies, s, seg, maximum_area, rank, target, name, feature, source, extra) -> Endmember:
     if not len(seg.areas):
-        raise ValueError(f"{name}: no cluster of at least {seg.minimum_area} pixels was found. "
-                         "Lower the minimum area or change the target peak.")
+        raise NoClusterError(f"{name}: no cluster of at least {seg.minimum_area} pixels was found. "
+                             "Lower the minimum area or change the target peak.", seg.labels > 0)
     small = np.ones(len(seg.areas), bool) if maximum_area is None else seg.areas <= maximum_area
     edge = small & _touches_area_edge(seg.labels, s); keep = small & ~edge
     if small.any() and not keep.any():
-        raise ValueError(f"{name}: every cluster touches the edge of the sample area. "
-                         "Change the area or allow clusters at its edge.")
+        raise NoClusterError(f"{name}: every cluster touches the edge of the sample area. "
+                             "Change the area or allow clusters at its edge.", seg.labels > 0)
     if not keep.any():
-        raise ValueError(f"{name}: every cluster is larger than the maximum of {maximum_area} pixels "
-                         f"(the smallest has {int(seg.areas.min())}). Raise the maximum cluster size.")
+        raise NoClusterError(f"{name}: every cluster is larger than the maximum of {maximum_area} pixels "
+                             f"(the smallest has {int(seg.areas.min())}). Raise the maximum cluster size.", seg.labels > 0)
     relabel = np.zeros(len(keep) + 1, np.int32)
     relabel[1:][keep] = np.arange(1, int(keep.sum()) + 1)
     labels, profiles = relabel[seg.labels], seg.mean_profiles[keep]
@@ -250,8 +258,9 @@ def extract_secondary(od, energies, s: ExtractionSettings) -> Endmember:
     return replace(member, histogram_image=whole)
 
 
-def extract_matrix(od, energies, s: ExtractionSettings, others: list[Endmember]) -> Endmember:
-    """Mean of the unassigned pixels without a dominant pi* absorption peak."""
+def extract_matrix(od, energies, s: ExtractionSettings, others: list[Endmember], left_out=()) -> Endmember:
+    """Mean of the unassigned pixels without a dominant pi* absorption peak.
+    ``left_out`` holds masks of further pixels that are not matrix."""
     e = np.asarray(energies, float)
     peaks = _inside(peak_map(pre_edge_subtract(od, e, s.pre_edge_range), e, (e.min(), e.max())), od, s)
     region = np.isfinite(od).all(axis=0) & (peaks >= s.matrix_min_eV - 1e-6)
@@ -259,6 +268,8 @@ def extract_matrix(od, energies, s: ExtractionSettings, others: list[Endmember])
         region &= other.clusters == 0
         if other.excluded is not None:
             region &= ~other.excluded
+    for mask in left_out:
+        region &= ~mask
     if not region.any():
         raise ValueError(f"Matrix: no unassigned pixel has its maximum OD at or above {s.matrix_min_eV:g} eV.")
     threshold = (float(s.matrix_min_eV), float(e.max()))
