@@ -98,6 +98,9 @@ class ScanSwitchingTests(unittest.TestCase):
 
     def test_progress_is_shown_and_latest_choice_wins(self):
         self.w.load_scan(self.long)
+        self.w.show(); QApplication.processEvents()
+        place = lambda: (self.w.size(), self.w.centralWidget().geometry(), self.w.image_view.geometry())
+        before = place()
         gate, entered = threading.Event(), threading.Event()
 
         def slow(path, progress=None):
@@ -114,6 +117,8 @@ class ScanSwitchingTests(unittest.TestCase):
             self._wait(lambda: entered.is_set() and self.w.load_progress.value() == 2)
             self.assertEqual(self.w.load_progress.maximum(), 6)
             self.assertIn("b_short", self.w.load_label.text())
+            self.assertTrue(self.w.statusBar().isAncestorOf(self.w.load_panel))
+            self.assertEqual(place(), before)                         # nothing moves
             self.assertEqual(self.w.scan.header.path, self.long)      # still usable meanwhile
             self._click(self.long)                                    # changed their mind
             self.assertTrue(self.w.load_panel.isHidden())

@@ -352,20 +352,24 @@ class MainWindow(QMainWindow):
         self.image_view.ui.roiBtn.hide()
         self.image_view.ui.menuBtn.hide()
         self.image_view.setMinimumSize(600, 450)
-        # Shown only while a scan is being read; the previous image stays
-        # visible (and usable) underneath until the new one is ready.
+        # Shown in the status bar only while a scan is being read; the previous
+        # image stays visible (and usable) until the new one is ready.
         self.load_progress = QProgressBar()
         self.load_progress.setTextVisible(True)
-        self.load_progress.setMinimumHeight(22)
+        self.load_progress.setFixedSize(260, 18)
         self.load_label = QLabel()
         self.load_label.setStyleSheet("font-weight: bold;")
         self.load_panel = QWidget()
         load_row = QHBoxLayout(self.load_panel)
         load_row.setContentsMargins(0, 0, 0, 0)
         load_row.addWidget(self.load_label)
-        load_row.addWidget(self.load_progress, stretch=1)
+        load_row.addWidget(self.load_progress)
+        status_bar = self.statusBar()
+        status_bar.addPermanentWidget(self.load_panel)      # right side: messages stay readable
+        # Reserve the height, so that nothing moves when the bar appears.
+        self.load_label.setText("Loading")
+        status_bar.setFixedHeight(max(status_bar.sizeHint().height(), self.load_panel.sizeHint().height() + 6))
         self.load_panel.hide()
-        layout.addWidget(self.load_panel)
         layout.addWidget(self.image_view, stretch=3)
 
         energy_view = EnergyDragViewBox()
