@@ -20,7 +20,8 @@ so the same OD stack and settings always give the same endmembers:
 Clusters and matrix use only the pixels inside ``sample_area`` when it is given, so
 that the empty area and the support around the sample cannot be selected.
 Pixels whose OD range (max - min over all energies) is at or below ``minimum_signal``
-are left out in the same way.
+are left out in the same way.  With ``exclude_area_edge``, clusters that touch the
+border of ``sample_area`` are not candidates: they may be cut off by it.
 """
 from __future__ import annotations
 
@@ -55,6 +56,7 @@ class ExtractionSettings:
     secondary_rank: int = 1
     sample_area: tuple[int, int, int, int] | None = None  # x, y, width, height (pixels); None = whole image
     minimum_signal: float = 0.0            # OD range (max - min) a pixel must exceed; 0 = off
+    exclude_area_edge: bool = False        # leave out clusters that touch the border of sample_area
 
 
 @dataclass(frozen=True)
@@ -72,7 +74,8 @@ class Endmember:
     candidates: NDArray[np.float64] | None = None  # (cluster, energy) mean OD of every cluster
     excluded: NDArray[np.bool_] | None = None      # pixels of the clusters above the maximum size
     candidate_areas: tuple[int, ...] = ()
-    excluded_areas: tuple[int, ...] = ()
+    excluded_areas: tuple[int, ...] = ()           # above the maximum size
+    edge_areas: tuple[int, ...] = ()               # touching the border of the sample area
     candidate_count: int = 1               # clusters that can be chosen by rank
     histogram_image: NDArray[np.float64] | None = None  # image the threshold was derived from
 
@@ -132,11 +135,27 @@ def _check(energies, s: ExtractionSettings) -> None:
             raise ValueError(f"The {name} ({a:g}–{b:g} eV) contains no measured energy.")
 
 
+def _touches_area_edge(labels, s: ExtractionSettings) -> NDArray[np.bool_]:
+    """For every cluster, whether it has a pixel in the outermost row or column of
+    the sample area (all False without a sample area)."""
+    touches = np.zeros(int(labels.max()) + 1, bool)
+    if s.exclude_area_edge and s.sample_area is not None:
+        x, y, width, height = s.sample_area
+        inside = labels[max(0, y):max(0, y + height), max(0, x):max(0, x + width)]
+        for line in (inside[0], inside[-1], inside[:, 0], inside[:, -1]):
+            touches[line] = True
+    return touches[1:]
+
+
 def _select(od, energies, s, seg, maximum_area, rank, target, name, feature, source, extra) -> Endmember:
     if not len(seg.areas):
         raise ValueError(f"{name}: no cluster of at least {seg.minimum_area} pixels was found. "
                          "Lower the minimum area or change the target peak.")
-    keep = np.ones(len(seg.areas), bool) if maximum_area is None else seg.areas <= maximum_area
+    small = np.ones(len(seg.areas), bool) if maximum_area is None else seg.areas <= maximum_area
+    edge = small & _touches_area_edge(seg.labels, s); keep = small & ~edge
+    if small.any() and not keep.any():
+        raise ValueError(f"{name}: every cluster touches the edge of the sample area. "
+                         "Change the area or allow clusters at its edge.")
     if not keep.any():
         raise ValueError(f"{name}: every cluster is larger than the maximum of {maximum_area} pixels "
                          f"(the smallest has {int(seg.areas.min())}). Raise the maximum cluster size.")
@@ -144,7 +163,7 @@ def _select(od, energies, s, seg, maximum_area, rank, target, name, feature, sou
     relabel[1:][keep] = np.arange(1, int(keep.sum()) + 1)
     labels, profiles = relabel[seg.labels], seg.mean_profiles[keep]
     excluded = (seg.labels > 0) & (labels == 0)
-    areas = tuple(int(a) for a in seg.areas[keep]); excluded_areas = tuple(int(a) for a in seg.areas[~keep])
+    areas = tuple(int(a) for a in seg.areas[keep]); excluded_areas = tuple(int(a) for a in seg.areas[~small]); edge_areas = tuple(int(a) for a in seg.areas[edge])
     frame = _frame(energies, target)
     heights = np.array([normalize_spectrum(p, energies, s)[frame] for p in profiles])
     ranking, count = {}, 1
@@ -174,11 +193,12 @@ def _select(od, energies, s, seg, maximum_area, rank, target, name, feature, sou
         "connectivity": 4, "profile_source": "OD (analysis input)", "target_peak_eV": float(target),
         "energy_eV": float(np.asarray(energies)[frame]), "cluster_rule": s.cluster_rule,
         "candidate_clusters": len(areas), "excluded_cluster_areas": list(excluded_areas),
+        **({"excluded_at_sample_area_edge": list(edge_areas)} if s.exclude_area_edge and s.sample_area is not None else {}),
          "endmember_pixels": int(region.sum()),
         "wizard_settings": settings_record(s), **ranking, **extra,
     }
     return Endmember(name, spectrum, region, labels, feature, source, seg.threshold,
-                     seg.minimum_area, cluster_id, parameters, profiles, excluded, areas, excluded_areas, count)
+                     seg.minimum_area, cluster_id, parameters, profiles, excluded, areas, excluded_areas, edge_areas, count)
 
 
 def settings_record(s: ExtractionSettings) -> dict:

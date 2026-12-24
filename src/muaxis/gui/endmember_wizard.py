@@ -95,6 +95,10 @@ class _AreaPage(QWizardPage):
         self.signal_label = QLabel(); signal_row = QHBoxLayout()
         for widget in (QLabel("Minimum signal (OD max − min)"), self.signal, self.signal_label): signal_row.addWidget(widget)
         signal_row.addStretch(); root.addLayout(signal_row)
+        self.edge_check = QCheckBox("Do not use clusters that touch the edge of the rectangle"); self.edge_check.setChecked(True)
+        self.edge_check.setToolTip("The rectangle may cut such clusters off, so that their spectrum would depend on where it was drawn.\n"
+                                   "No effect when the whole image is used.")
+        root.addWidget(self.edge_check)
         self.range_map = signal_range(wizard.od)
         self.plot = pg.PlotWidget(); self.plot.setAspectLocked(True); self.plot.invertY(True); root.addWidget(self.plot, 1)
         finite = np.isfinite(wizard.od); count = finite.sum(axis=0)
@@ -273,6 +277,8 @@ class _ExtractionPage(QWizardPage):
         if member.excluded_areas:
             text += (f" Excluded above the maximum size (gray): {len(member.excluded_areas)} "
                      f"({', '.join(map(str, sorted(member.excluded_areas, reverse=True)[:5]))} pixels).")
+        if member.edge_areas:
+            text += f" Not used because they touch the edge of the sample area (gray): {len(member.edge_areas)}."
         if self.tolerance is None:
             p = member.parameters
             text += (f" Threshold {low:.4g}: midway between the histogram mode ({p['histogram_mode']:.4g}) and the first "
@@ -356,8 +362,12 @@ class EndmemberWizard(QWizard):
                 boxes.append((page.tolerance, s.primary_tolerance_eV))
             for box, value in boxes:
                 blocked = box.blockSignals(True); box.setValue(value); box.blockSignals(blocked)
+        # Runs made before this choice existed ranked the clusters differently:
+        # start those from the first candidate, with the current default.
+        known = "exclude_area_edge" in previous
+        if known: self.area_page.edge_check.setChecked(bool(previous["exclude_area_edge"]))
         # A skipped candidate is only the same cluster in the same data.
-        if previous.get("input_source") == self.input_source:
+        if known and previous.get("input_source") == self.input_source:
             for page, rank in ((self.primary_page, s.primary_rank), (self.secondary_page, s.secondary_rank)):
                 page.rank, page._ranking_key = rank, page.ranking_key(self.settings())
 
@@ -379,7 +389,8 @@ class EndmemberWizard(QWizard):
             primary_max_area=self.primary_page.max_area.value() or None,
             secondary_max_area=self.secondary_page.max_area.value() or None,
             primary_rank=self.primary_page.rank, secondary_rank=self.secondary_page.rank,
-            sample_area=self.area_page.area(), minimum_signal=self.area_page.signal.value())
+            sample_area=self.area_page.area(), minimum_signal=self.area_page.signal.value(),
+            exclude_area_edge=self.area_page.edge_check.isChecked())
 
     def accept(self) -> None:
         entries = []

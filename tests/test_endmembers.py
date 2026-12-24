@@ -123,6 +123,27 @@ class ExtractionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no valid pixel"):
             extract_primary(self.od, self.e, replace(SETTINGS, sample_area=(50, 50, 5, 5)))
 
+    def test_clusters_touching_the_sample_area_edge_are_not_candidates(self):
+        # The richest cluster occupies rows 20-25 and columns 2-7.
+        cut = replace(SETTINGS, sample_area=(4, 0, 30, 38)); on = replace(cut, exclude_area_edge=True)
+        self.assertEqual(int(extract_primary(self.od, self.e, cut).region.sum()), 24)          # a fragment
+        other = replace(SETTINGS, sample_area=(1, 0, 36, 25), exclude_area_edge=True)          # cuts only the richest one
+        member = extract_primary(self.od, self.e, other)
+        expected = np.zeros((40, 40), bool); expected[2:8, 2:8] = True
+        np.testing.assert_array_equal(member.region, expected)
+        self.assertEqual((member.edge_areas, member.parameters["excluded_at_sample_area_edge"]), ((30,), [30]))
+        self.assertEqual(member.parameters["excluded_cluster_areas"], []); self.assertEqual(int(member.excluded.sum()), 30)
+        second = extract_secondary(self.od, self.e, other)
+        self.assertFalse((extract_matrix(self.od, self.e, other, [member, second]).region & member.excluded).any())
+        # Reaching the outermost row is touching; one row further inside is not.
+        for height, count in ((26, 1), (27, 2)):
+            s = replace(other, sample_area=(1, 0, 36, height))
+            self.assertEqual(extract_primary(self.od, self.e, s).parameters["candidate_clusters"], count)
+        with self.assertRaisesRegex(ValueError, "touches the edge"):
+            extract_primary(self.od, self.e, on)
+        whole = replace(SETTINGS, exclude_area_edge=True)                                      # no area, no edge
+        np.testing.assert_array_equal(extract_primary(self.od, self.e, whole).region, extract_primary(self.od, self.e, SETTINGS).region)
+
     def test_low_signal_pixels_are_left_out_of_every_step(self):
         from muaxis.processing.premap import peak_map, signal_range
         od = self.od.copy(); outside = np.zeros((40, 40), bool); outside[:, 32:] = True
@@ -218,6 +239,8 @@ class WizardTests(unittest.TestCase):
     def test_sample_area_page(self):
         self.win.open_wizard(); wizard = self.win.wizard; page = wizard.area_page
         self.assertIsNone(wizard.settings().sample_area)                           # whole image by default
+        self.assertTrue(wizard.settings().exclude_area_edge); page.edge_check.setChecked(False); self.assertFalse(wizard.settings().exclude_area_edge)
+        page.edge_check.setChecked(True)
         page.roi.setPos((3, 1)); page.roi.setSize((30, 35))
         self.assertEqual(wizard.settings().sample_area, (3, 1, 30, 35))
         page.boxes[0].setValue(20)                                                 # clamped to the image
@@ -331,6 +354,11 @@ class WizardTests(unittest.TestCase):
         again.restart(); again.next(); again.next(); self.assertEqual(again.primary_page.rank, 2)
         again.primary_page.min_area.setValue(5); self.assertEqual(again.primary_page.rank, 1)
         again.settings_page.reset(); self.assertEqual(again.settings().band, (291.0, 292.0))
+        # A run saved before clusters at the edge were left out starts from the first candidate.
+        older = json.loads(json.dumps(groups))
+        for group in older.values(): group["analysis_parameters"]["wizard_settings"].pop("exclude_area_edge")
+        early = reopen(older); early.open_wizard(); self.addCleanup(early.wizard.close)
+        self.assertEqual((early.wizard.settings().primary_rank, early.wizard.settings().exclude_area_edge), (1, True))
         other = reopen(groups, "Registered OD"); self.assertIn("made from OD", other.status.text())
         other.open_wizard(); self.addCleanup(other.wizard.close); self.assertEqual(other.wizard.settings().primary_rank, 1)
         kept, record["analysis_parameters"] = record["analysis_parameters"], {}
